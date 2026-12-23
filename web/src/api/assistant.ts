@@ -167,7 +167,7 @@ export async function saveAssistantNote(input: {
 /** 一轮回复：`mode='draft'` 表示后台还没接模型，内容是服务端按记录生成的草稿。 */
 export interface AssistantReply {
   reply: string
-  mode: 'model' | 'draft'
+  mode: 'model' | 'draft' | 'action'
   model: string
   reason: string
   digest: AssistantDigestView | null
@@ -229,7 +229,7 @@ export async function chatWithAssistant(
   }
   return {
     reply,
-    mode: data.mode === 'draft' ? 'draft' : 'model',
+    mode: data.mode === 'draft' ? 'draft' : data.mode === 'action' ? 'action' : 'model',
     model: String(data.model || ''),
     reason: String(data.reason || ''),
     digest: (data.digest as AssistantDigestView | null) ?? null,

@@ -72,7 +72,7 @@
                 type="button"
                 class="text-[11px] font-semibold text-brand-600 underline hover:text-brand-700 dark:text-brand-300"
                 data-ai-model-expand
-                @click="modelsOpen = true"
+                @click="openModelPicker"
               >
                 列表（{{ modelChoices.length }}）
               </button>
@@ -96,48 +96,10 @@
             :disabled="busy"
             data-ai-model
           />
-          <!-- 拉回来的模型**横着排**（用户 2026-10-17：「重起一行横向显示模型列表，以减少空间占用」）：
-               原来是竖着一列带滚动条的清单，十几个模型就顶掉半屏。点一条即填入上面的输入框，仍可手填。 -->
-          <div v-if="modelsOpen && modelChoices.length" class="mt-2 rounded-xl border border-border bg-surface/60 px-2.5 py-2" data-ai-model-list>
-            <div class="flex items-center justify-between gap-2">
-              <p class="text-[10px] font-extrabold uppercase tracking-[.18em] text-muted-foreground">
-                {{ modelListTitle }}
-              </p>
-              <button
-                type="button"
-                class="shrink-0 text-[10px] font-semibold text-muted-foreground underline hover:text-foreground"
-                data-ai-model-collapse
-                @click="modelsOpen = false"
-              >收起</button>
-            </div>
-            <div class="mt-1.5 flex flex-wrap gap-1">
-              <button
-                v-for="name in modelChoices"
-                :key="name"
-                type="button"
-                class="max-w-full break-all rounded-full border px-2 py-0.5 text-left font-mono text-[11px] leading-4 transition-colors disabled:opacity-60"
-                :class="name === form.model
-                  ? 'border-brand-400 bg-brand-50 font-bold text-brand-700 dark:border-brand-500/40 dark:bg-brand-500/15 dark:text-brand-200'
-                  : 'border-border bg-surface text-foreground hover:border-brand-300 hover:bg-muted'"
-                :title="name"
-                :data-ai-model-option="name"
-                :disabled="busy"
-                @click="pickModel(name)"
-              >
-                {{ name }}<span v-if="name === form.model"> · 已选</span><span v-else-if="name === settings?.model"> · 在用</span>
-              </button>
-            </div>
-            <p
-              v-if="presetOnlyNames.length"
-              class="mt-1.5 border-t border-border pt-1.5 text-[10px] leading-4 text-muted-foreground"
-              data-ai-model-preset-hint
-            >
-              预设常见名字（服务器上没拉到，填了不一定能用，可以直接手填）：
-              {{ presetOnlyNames.slice(0, 8).join('、') }}{{ presetOnlyNames.length > 8 ? ' …' : '' }}
-            </p>
-          </div>
-          <span v-else-if="modelChoices.length" class="mt-1 block text-[11px] leading-4 text-muted-foreground">
-            已拉到 {{ modelChoices.length }} 个模型，当前用「{{ form.model || '（未填）' }}」；点右上「列表（{{ modelChoices.length }}）」可换。
+          <!-- 模型候选放进弹框（带模糊搜索）：几百个模型平铺在表单里会把页面撑得很长。
+               点「列表（N）」或拉取/测试成功后打开弹框，搜索并点选一条即填入上面输入框。 -->
+          <span v-if="modelChoices.length" class="mt-1 block text-[11px] leading-4 text-muted-foreground">
+            已拉到 {{ modelChoices.length }} 个模型，当前用「{{ form.model || '（未填）' }}」；点右上「列表（{{ modelChoices.length }}）」在弹框里搜索更换。
           </span>
           <span v-else class="mt-1 block text-[11px] leading-4 text-muted-foreground">
             还没拉到模型列表：点上面「拉取服务器列表」按当前服务商列一遍再选；也可以直接填名字（服务商上线新模型时不用改代码）。
@@ -317,6 +279,86 @@
         </p>
       </div>
     </div>
+
+    <!-- 模型选择弹框：支持模糊搜索（子序列匹配），点一条即选用 -->
+    <Modal v-model="modelsOpen" title="选择模型" size="lg">
+      <div class="space-y-3" data-ai-model-list>
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <p class="text-[10px] font-extrabold uppercase tracking-[.18em] text-muted-foreground">
+            {{ modelListTitle }}
+          </p>
+          <span class="shrink-0 text-[11px] text-muted-foreground" data-ai-model-count>
+            {{ modelSearch.trim() ? `找到 ${filteredModelChoices.length} / ${modelChoices.length} 个` : `共 ${modelChoices.length} 个` }}
+          </span>
+        </div>
+        <div class="relative">
+          <svg
+            class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+            fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"
+          >
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M21 21l-4.35-4.35M10.5 18a7.5 7.5 0 100-15 7.5 7.5 0 000 15z" />
+          </svg>
+          <input
+            ref="modelSearchInput"
+            v-model="modelSearch"
+            type="text"
+            class="input-field !py-0 h-10 pl-9 pr-12 font-mono text-[13px]"
+            placeholder="模糊搜索模型名，如 claude sonnet、qwen、ds"
+            autocomplete="off"
+            spellcheck="false"
+            data-ai-model-search
+          />
+          <button
+            v-if="modelSearch"
+            type="button"
+            class="absolute right-3 top-1/2 -translate-y-1/2 text-[11px] font-semibold text-muted-foreground underline hover:text-foreground"
+            data-ai-model-search-clear
+            @click="modelSearch = ''"
+          >清除</button>
+        </div>
+        <div v-if="filteredModelChoices.length" class="flex max-h-[50vh] flex-wrap content-start gap-1.5 overflow-y-auto pr-1" data-ai-model-options>
+          <button
+            v-for="name in filteredModelChoices"
+            :key="name"
+            type="button"
+            class="max-w-full break-all rounded-full border px-2.5 py-1 text-left font-mono text-[11px] leading-4 transition-colors disabled:opacity-60"
+            :class="name === form.model
+              ? 'border-brand-400 bg-brand-50 font-bold text-brand-700 dark:border-brand-500/40 dark:bg-brand-500/15 dark:text-brand-200'
+              : 'border-border bg-surface text-foreground hover:border-brand-300 hover:bg-muted'"
+            :title="name"
+            :data-ai-model-option="name"
+            :disabled="busy"
+            @click="pickModel(name)"
+          >
+            {{ name }}<span v-if="name === form.model"> · 已选</span><span v-else-if="name === settings?.model"> · 在用</span>
+          </button>
+        </div>
+        <p
+          v-else
+          class="rounded-xl border border-dashed border-border px-3 py-6 text-center text-xs leading-5 text-muted-foreground"
+          data-ai-model-empty
+        >
+          没有匹配「{{ modelSearch }}」的模型，换个关键词试试，或清空搜索看全部。
+        </p>
+        <p
+          v-if="presetOnlyNames.length"
+          class="border-t border-border pt-2 text-[10px] leading-4 text-muted-foreground"
+          data-ai-model-preset-hint
+        >
+          预设常见名字（服务器上没拉到，填了不一定能用，可以直接手填）：
+          {{ presetOnlyNames.slice(0, 8).join('、') }}{{ presetOnlyNames.length > 8 ? ' …' : '' }}
+        </p>
+        <div class="flex items-center justify-between gap-2 border-t border-border pt-3">
+          <span class="text-[11px] leading-4 text-muted-foreground">点一条即选用，仍需点「保存设置」才会生效。</span>
+          <button
+            type="button"
+            class="btn-secondary !h-9 !rounded-xl"
+            data-ai-model-collapse
+            @click="modelsOpen = false"
+          >关闭</button>
+        </div>
+      </div>
+    </Modal>
   </div>
 </template>
 
@@ -329,7 +371,8 @@
  * 服务商预设联动、密钥掩码回显、连通性测试与结果明细，跟 SyncPanel 的理由一样
  * ——不是一维的键值能表达的。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref } from 'vue'
+import Modal from './Modal.vue'
 import {
   detectLocalOllama,
   getAssistantSettings,
@@ -409,7 +452,7 @@ const presetOnlyNames = computed(() =>
  * 模型候选 = 实到的排在前面 + 预设里剩下的；只渲染成可点的清单，
  * 不再用 input 的 datalist —— datalist 在手机上弹不出来，就成了「列表看得见、名字选不上」。
  */
-const modelChoices = computed(() => [...pulledModels.value, ...presetOnlyNames.value].slice(0, 200))
+const modelChoices = computed(() => [...pulledModels.value, ...presetOnlyNames.value])
 const modelListTitle = computed(() => (pulledModels.value.length
   ? `服务器上可用（${pulledModels.value.length}）· 点一个选用`
   : `预设常见名字（${modelChoices.value.length}）· 还没从服务器拉到列表`))
@@ -420,6 +463,52 @@ const pendingModelChange = computed(() => !!settings.value && (form.model || '')
  * （用户 2026-10-17 要求）。需要再换时点「列表（N）」展开，或重新拉一遍。
  */
 const modelsOpen = ref(false)
+/** 模型弹框里的搜索词：按空格分词，每个词都要命中（包含或子序列），命中靠前的排前面。 */
+const modelSearch = ref('')
+const modelSearchInput = ref<HTMLInputElement | null>(null)
+
+function fuzzyModelScore(name: string, tokens: string[]): number | null {
+  const lower = name.toLowerCase()
+  let total = 0
+  for (const token of tokens) {
+    const idx = lower.indexOf(token)
+    if (idx >= 0) {
+      total += idx
+      continue
+    }
+    // 子序列匹配：输入 ds3 能匹配 deepseek-v3，输入 clsn 能匹配 claude-sonnet
+    let pos = 0
+    for (const ch of token) {
+      const next = lower.indexOf(ch, pos)
+      if (next < 0) return null
+      pos = next + 1
+    }
+    // 子序列命中排在「连续包含」之后，同时更短的模型名靠前
+    total += 100 + lower.length
+  }
+  return total
+}
+
+/** 模型名模糊筛选：空搜索返回全部；否则按命中质量排序。 */
+function filterModels(names: string[], query: string): string[] {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
+  if (!tokens.length) return names
+  return names
+    .map((name, index) => ({ name, index, score: fuzzyModelScore(name, tokens) }))
+    .filter((item): item is { name: string; index: number; score: number } => item.score !== null)
+    .sort((a, b) => a.score - b.score || a.index - b.index)
+    .map((item) => item.name)
+}
+
+const filteredModelChoices = computed(() => filterModels(modelChoices.value, modelSearch.value))
+
+/** 打开模型选择弹框：每次打开清空搜索词并聚焦搜索框。 */
+function openModelPicker() {
+  if (!modelChoices.value.length) return
+  modelSearch.value = ''
+  modelsOpen.value = true
+  nextTick(() => modelSearchInput.value?.focus())
+}
 /** 思考度说明：支持程度由服务商决定；Ollama 实测只认开/关，关最省时间。 */
 const thinkingEffortNote = computed(() => {
   if (!form.thinking_enabled) return '总开关已关：所有对话都不让模型先思考。'
@@ -568,6 +657,7 @@ async function save() {
 function pickModel(name: string) {
   form.model = name
   modelsOpen.value = false
+  modelSearch.value = ''
   notice.value = `已选用 ${name}，点「保存设置」后生效。`
 }
 
@@ -588,7 +678,7 @@ async function pullModels() {
       if (!names.length) {
         notice.value = '连接正常，但这个服务没有返回模型列表，直接填模型名即可'
       } else {
-        modelsOpen.value = true
+        openModelPicker()
         // 当前填的名字不在服务器上时，顺手回填一个真能用的，省得选完还报 404
         const stale = !form.model || !names.includes(form.model)
         if (stale) {
@@ -596,8 +686,8 @@ async function pullModels() {
           if (suggested) form.model = suggested
         }
         notice.value = stale && form.model
-          ? `已拉取 ${names.length} 个模型，并回填了「${form.model}」（点列表里任意一条可换，保存后生效）`
-          : `已拉取 ${names.length} 个模型，点列表里的一条选用`
+          ? `已拉取 ${names.length} 个模型，并回填了「${form.model}」；在弹框里搜索可换，保存后生效`
+          : `已拉取 ${names.length} 个模型，在弹框里搜索并点选一条（保存后生效）`
       }
     }
   } catch (err: any) {
@@ -616,7 +706,11 @@ async function testConnection() {
   try {
     const result = await testAssistantSettings(payload())
     testResult.value = result
-    if (result.ok) notice.value = '测试通过'
+    if (result.ok) {
+      notice.value = '测试通过'
+      // 测试通过后直接弹出模型选择框（带模糊搜索），方便马上选一个能用的模型。
+      if (result.models?.length) openModelPicker()
+    }
   } catch (err: any) {
     testResult.value = null
     errorMsg.value = err?.message || '测试连接失败'

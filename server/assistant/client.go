@@ -84,7 +84,10 @@ type client struct {
 	// thinkingEffort 是本次对话的思考度（off/low/medium/high）；由 handler
 	// 按「面板临时值 → 个人偏好 → 后台默认」算好后放进 client。
 	thinkingEffort string
-	http           *http.Client
+	// temperature 为空时不下发（沿用上游默认）；抓取分类这类要稳定 JSON 的
+	// 调用会设一个低温值，避免 0.6B 模型随机发挥。
+	temperature *float64
+	http        *http.Client
 }
 
 func newClient(s Settings) *client {
@@ -124,6 +127,7 @@ type chatRequest struct {
 	//     low/medium/high 原样发，由上游决定是否支持。
 	// 「思考模型只吐思维链、没有正文」的自动重试也会用 "none"。
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	Temperature     *float64 `json:"temperature,omitempty"`
 }
 
 type chatResponse struct {
@@ -156,7 +160,7 @@ func (c *client) Chat(ctx context.Context, messages []Message) (ChatResult, erro
 	if len(messages) == 0 {
 		return ChatResult{}, &apiError{Message: "对话内容为空，没有可发送的消息"}
 	}
-	payload := chatRequest{Model: c.model, Messages: messages, Stream: false}
+	payload := chatRequest{Model: c.model, Messages: messages, Stream: false, Temperature: c.temperature}
 	if c.provider == "ollama" {
 		payload.KeepAlive = ollamaKeepAlive
 	}

@@ -377,6 +377,13 @@ export const useThemeStore = defineStore('theme', () => {
         ? 'system'
         : 'dark'
     setMode(next)
+    // 主题模式以服务端个人配置为准：auth.ts 的 loadUserPreferences 每次刷新都会用
+    // theme_mode 覆盖本地值。只写 localStorage 的话，刷新后又会被服务端的旧值
+    // （通常是默认 system）重置。这里静默保存到服务端，失败不影响本地切换。
+    // 动态 import：api/config → api/request → stores/auth → stores/theme 有环，运行期再取。
+    void import('../api/config')
+      .then(({ updateConfig }) => updateConfig('theme_mode', next))
+      .catch(() => {})
   }
 
   function persistTones() {

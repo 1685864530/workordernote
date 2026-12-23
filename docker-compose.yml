@@ -1,9 +1,15 @@
 services:
   workordernote:
-    # 公开镜像走 GitHub Container Registry（用户 2026-11-16：「改为 github 路径」）：
-    # GHCR 匿名可拉，外面的人 `docker compose up` 就能起。内网私服只用于自建部署，
-    # 不写进随包发布的 compose。
-    image: ghcr.io/magicindex/workordernote:0.55.0
+    # 本地构建：用 Dockerfile.custom（国内镜像源：npmmirror / 阿里云 apk /
+    # goproxy.cn，无需代理）。改 server/ 或 web/ 代码后执行
+    # `docker compose up -d --build` 即可生效。
+    build:
+      context: .
+      dockerfile: Dockerfile.custom
+      args:
+        VERSION: 0.55.0-local
+        GIT_COMMIT: local
+    image: workordernote:local
     container_name: workordernote
     # 数据目录属主是 1000:1001 时必须对齐，否则容器写不进 SQLite 且不报错
     user: "1000:1001"
@@ -16,7 +22,8 @@ services:
       - ENV=release
       - DATA_DIR=/app/data
       - TZ=Asia/Shanghai
-    command: ["-data-dir", "/app/data", "-web-dir", "./static/dist", "-log-console"]
+    command:
+      ["-data-dir", "/app/data", "-web-dir", "./static/dist", "-log-console"]
     restart: unless-stopped
     # 若本机跑着 watchtower，建议加这一条，避免自建镜像被上游原版覆盖
     labels:

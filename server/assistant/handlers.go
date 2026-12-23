@@ -114,6 +114,15 @@ func handleChat(db *gorm.DB) gin.HandlerFunc {
 		}
 		systemPrompt = withThinkingEffortPrompt(systemPrompt, thinkingEffort)
 
+		// 动作层先处理：查询未完成/记事本，以及「先复述、确认后执行」的标记完成/创建。
+		// 不是这些请求时 handled=false，继续走原来的数据+模型链路。
+		if reply, handled := tryWebAction(db, userID, lastUserText(messages), body.Digest, settings,
+			strings.TrimSpace(c.GetHeader("X-Client-Id")), time.Now()); handled {
+			logger.Info("assistant-action: 已处理（user=%d，耗时 %dms）", userID, time.Since(started).Milliseconds())
+			respondAction(c, reply, settings.Model, thinkingMode, thinkingEffort, started)
+			return
+		}
+
 		// 取数据不依赖模型：即使模型没接上，也要能据此出草稿。
 		digest, found, err := resolveDigest(db, c.GetUint("userID"), body.Digest, messages)
 		if err != nil {

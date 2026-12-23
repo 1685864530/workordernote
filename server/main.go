@@ -43,7 +43,109 @@ func main() {
 	// assistant，直接依赖会绕成 import cycle）。
 	assistant.RegisterWorkDigestProvider(workDigestProvider)
 	assistant.RegisterNoteSaver(saveAssistantNote)
+	// 网页版小秘的动作能力：查询未完成/记事本，以及确认后标记完成/创建三类记录。
+	// 数据逻辑都在 reminder 包，这里只做参数适配。
+	assistant.RegisterActionProvider(assistant.ActionProvider{
+		Query: func(db *gorm.DB, userID uint, req assistant.ActionQueryRequest) (assistant.ActionQueryResult, error) {
+			res, err := reminder.QueryForAssistant(db, userID, reminder.AssistantQueryOptions{
+				Kind: req.Kind, Option: req.Option, From: req.From, To: req.To,
+				Keyword: req.Keyword, Text: req.Text, ListID: req.ListID, Limit: req.Limit,
+			}, time.Now())
+			if err != nil {
+				return assistant.ActionQueryResult{}, err
+			}
+			items := make([]assistant.ActionQueryItem, 0, len(res.Items))
+			for _, it := range res.Items {
+				items = append(items, assistant.ActionQueryItem{
+					ID: it.ID, Kind: it.Kind, Title: it.Title, Notes: it.Notes,
+					Day: it.Day, Clock: it.Clock, EndDay: it.EndDay, EndClock: it.EndClock,
+					ListName: it.ListName, RepeatRule: it.RepeatRule,
+					Overdue: it.Overdue, OverdueDay: it.OverdueDay,
+				})
+			}
+			return assistant.ActionQueryResult{
+				Kind: res.Kind, Label: res.Label, Total: res.Total, Items: items,
+				Truncated: res.Truncated, NeedsRange: res.NeedsRange,
+			}, nil
+		},
+		Complete: func(db *gorm.DB, userID, reminderID uint, originClientID string) (assistant.ActionCompleteResult, error) {
+			info, err := reminder.CompleteForAssistant(db, userID, reminderID, originClientID)
+			if err != nil {
+				return assistant.ActionCompleteResult{}, err
+			}
+			return assistant.ActionCompleteResult{
+				ID: info.ID, Title: info.Title, Repeating: info.Repeating,
+				NextDue: info.NextDue, CompletedAt: info.CompletedAt,
+			}, nil
+		},
+		Create: func(db *gorm.DB, userID uint, in assistant.ActionCreateRequest, originClientID string) (assistant.ActionCreateResult, error) {
+			info, err := reminder.CreateForAssistant(db, userID, reminder.AssistantCreateInput{
+				Type: in.Type, Title: in.Title, Notes: in.Notes, RepeatRule: in.RepeatRule,
+				StartAt: in.StartAt, EndAt: in.EndAt,
+			}, originClientID)
+			if err != nil {
+				return assistant.ActionCreateResult{}, err
+			}
+			return assistant.ActionCreateResult{
+				ID: info.ID, Type: info.Type, Title: info.Title, ListName: info.ListName,
+				StartAt: info.StartAt, EndAt: info.EndAt,
+			}, nil
+		},
+	})
+	// QQ 机器人「随手记」：把已绑定用户发来的一句话交给小秘整理成待办/计划/记事
+	// 草稿，再由 reminder 的会话状态机负责追问、复述确认与落库。
+	reminder.SetQuickCaptureHandler(quickCaptureProvider)
+	reminder.SetQuickCaptureBatchHandler(quickCaptureBatchProvider)
 	server.Start()
+}
+
+// quickCaptureBatchProvider 把 assistant.ClassifyCaptureBatch 适配成 reminder 的批量回调。
+func quickCaptureBatchProvider(db *gorm.DB, userID uint, text string, hint *reminder.QuickCaptureBatch) (reminder.QuickCaptureBatch, error) {
+	var assistantHint *assistant.CaptureBatchResult
+	if hint != nil {
+		assistantHint = &assistant.CaptureBatchResult{Fallback: hint.Fallback}
+		for _, it := range hint.Items {
+			assistantHint.Items = append(assistantHint.Items, assistant.CaptureResult{
+				Type: it.Type, Title: it.Title, Notes: it.Notes,
+				StartAt: it.StartAt, EndAt: it.EndAt, RepeatRule: it.RepeatRule,
+				Missing: it.Missing, Fallback: it.Fallback,
+			})
+		}
+	}
+	res, err := assistant.ClassifyCaptureBatch(db, userID, text, assistantHint)
+	if err != nil {
+		return reminder.QuickCaptureBatch{}, err
+	}
+	out := reminder.QuickCaptureBatch{Fallback: res.Fallback}
+	for _, it := range res.Items {
+		out.Items = append(out.Items, reminder.QuickCaptureResult{
+			Type: it.Type, Title: it.Title, Notes: it.Notes,
+			StartAt: it.StartAt, EndAt: it.EndAt, RepeatRule: it.RepeatRule,
+			Missing: it.Missing, Fallback: it.Fallback,
+		})
+	}
+	return out, nil
+}
+
+// quickCaptureProvider 把 assistant.ClassifyCapture 适配成 reminder 的回调。
+func quickCaptureProvider(db *gorm.DB, userID uint, text string, hint *reminder.QuickCaptureResult) (reminder.QuickCaptureResult, error) {
+	var assistantHint *assistant.CaptureResult
+	if hint != nil {
+		assistantHint = &assistant.CaptureResult{
+			Type: hint.Type, Title: hint.Title, Notes: hint.Notes,
+			StartAt: hint.StartAt, EndAt: hint.EndAt, RepeatRule: hint.RepeatRule,
+			Missing: hint.Missing, Fallback: hint.Fallback,
+		}
+	}
+	r, err := assistant.ClassifyCapture(db, userID, text, assistantHint)
+	if err != nil {
+		return reminder.QuickCaptureResult{}, err
+	}
+	return reminder.QuickCaptureResult{
+		Type: r.Type, Title: r.Title, Notes: r.Notes,
+		StartAt: r.StartAt, EndAt: r.EndAt, RepeatRule: r.RepeatRule,
+		Missing: r.Missing, Fallback: r.Fallback,
+	}, nil
 }
 
 // saveAssistantNote 是「保存到记事本」的落库那一步：与小秘面板手动新建记事

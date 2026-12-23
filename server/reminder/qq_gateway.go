@@ -186,26 +186,39 @@ func handleQQC2CMessage(db *gorm.DB, token string, settings map[string]string, r
 	if err := json.Unmarshal(raw, &event); err != nil || event.Author.OpenID == "" {
 		return
 	}
-	parts := strings.Fields(strings.TrimSpace(event.Content))
-	if len(parts) != 2 || parts[0] != "/绑定" {
+	content := strings.TrimSpace(event.Content)
+	if content == "" {
 		return
 	}
+	if parts := strings.Fields(content); len(parts) == 2 && parts[0] == "/绑定" {
+		handleQQBind(db, token, settings, event.Author.OpenID, parts[1])
+		return
+	}
+	// 其余私聊文本交给「随手记」状态机（待办/计划/记事）；异步执行，
+	// 不阻塞网关读循环与心跳。重放的同一条消息按 id 去重。
+	if qqCaptureDedupeSeen(event.ID) {
+		return
+	}
+	go handleQQCaptureMessage(db, token, settings, event.Author.OpenID, content)
+}
+
+func handleQQBind(db *gorm.DB, token string, settings map[string]string, openID, codeValue string) {
 	var code QQBindCode
-	if err := db.Where("code = ? AND expires_at > ?", parts[1], time.Now()).First(&code).Error; err != nil {
-		_ = sendQQText(context.Background(), token, settings, event.Author.OpenID, "绑定码无效或已过期，请回到 Reminder 重新获取。")
+	if err := db.Where("code = ? AND expires_at > ?", codeValue, time.Now()).First(&code).Error; err != nil {
+		_ = sendQQText(context.Background(), token, settings, openID, "绑定码无效或已过期，请回到 Reminder 重新获取。")
 		return
 	}
-	encrypted, err := encryptTarget(db, event.Author.OpenID)
+	encrypted, err := encryptTarget(db, openID)
 	if err != nil {
 		return
 	}
 	now := time.Now()
-	binding := ChannelBinding{UserID: code.UserID, Channel: ChannelQQ, Target: encrypted, TargetMasked: maskTarget(ChannelQQ, event.Author.OpenID), Status: "active", VerifiedAt: &now}
+	binding := ChannelBinding{UserID: code.UserID, Channel: ChannelQQ, Target: encrypted, TargetMasked: maskTarget(ChannelQQ, openID), Status: "active", VerifiedAt: &now}
 	if err := db.Where("user_id = ? AND channel = ?", code.UserID, ChannelQQ).Assign(map[string]interface{}{"target": encrypted, "target_masked": binding.TargetMasked, "status": "active", "verified_at": &now, "last_error_code": ""}).FirstOrCreate(&binding).Error; err != nil {
 		return
 	}
 	_ = db.Delete(&code).Error
-	_ = sendQQText(context.Background(), token, settings, event.Author.OpenID, "绑定成功！之后到点的提醒会发送到这里。")
+	_ = sendQQText(context.Background(), token, settings, openID, "绑定成功！之后到点的提醒会发送到这里；也可以直接发一句话让小秘帮你记待办、计划或记事。")
 }
 
 func newQQBindCode() (string, error) {
