@@ -29,8 +29,8 @@
     <!-- 浏览器安装（PWA）：手机/电脑把网页装成独立应用 -->
     <InstallAppCard />
 
-    <!-- 迭代主线：先给一条主线，再往下才是逐版明细（用户 2026-10-17：精简、合并、更好读） -->
-    <div class="mt-5 rounded-2xl border border-border/70 bg-muted/30 p-3.5" data-version-themes>
+    <!-- 迭代主线：当前只保留当前版本，历史迭代记录已清理 -->
+    <div v-if="iterationThemes.length" class="mt-5 rounded-2xl border border-border/70 bg-muted/30 p-3.5" data-version-themes>
       <p class="text-xs font-extrabold uppercase tracking-[0.16em] text-muted-foreground">迭代主线</p>
       <ol class="mt-2 space-y-1.5">
         <li v-for="theme in iterationThemes" :key="theme.title" class="flex gap-2 text-[13px] leading-5" data-version-theme>
