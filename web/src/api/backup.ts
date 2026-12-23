@@ -75,6 +75,11 @@ export function restoreBackup(file: string) {
   return request.post('/api/backup/restore', { file })
 }
 
+/** 下载一份本机备份（大文件不设超时，流式返回 Blob）。 */
+export function downloadBackup(file: string) {
+  return request.get('/api/backup/download', { params: { file }, responseType: 'blob', timeout: 0 })
+}
+
 export function uploadRestore(file: File) {
   const form = new FormData()
   form.append('file', file)

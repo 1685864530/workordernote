@@ -89,6 +89,20 @@ func RegisterRoutes(admin *gin.RouterGroup, db *gorm.DB) {
 		}
 		response.Success(c, files)
 	})
+	// 下载一份本机备份到浏览器（备份可能很大，直接流式返回文件，不读进内存）。
+	admin.GET("/backup/download", func(c *gin.Context) {
+		name := c.Query("file")
+		if !validBackupName(name) {
+			response.ErrorBadRequest(c, "无效的备份文件名")
+			return
+		}
+		archive := filepath.Join(localDir(db), name)
+		if err := ensureRegularFile(archive); err != nil {
+			response.Error(c, http.StatusNotFound, response.CodeBadRequest, "备份文件不存在或已被清理")
+			return
+		}
+		c.FileAttachment(archive, name)
+	})
 	admin.POST("/backup/restore", func(c *gin.Context) {
 		var req struct {
 			File string `json:"file"`

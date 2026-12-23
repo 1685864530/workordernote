@@ -33,13 +33,20 @@ COPY web/ ./
 RUN npm run build
 
 FROM golang:1.26-alpine AS backend-builder
-# 仓库路径按基础镜像的 alpine 版本走；换 golang 基础镜像时要同步改这里。
-ARG ALPINE_BRANCH=v3.24
+# 不要写死 Alpine 分支：golang:1.26-alpine 现在基于 Alpine 3.25（默认源是
+# cdn.alpinelinux.org，国内常 TLS 失败）；写死 v3.24 会和镜像自带的 v3.25
+# 默认源混用。这里在构建时读 /etc/alpine-release，把 /etc/apk/repositories
+# 整体改写到阿里云同版本仓库，并在失败时重试（轻量服务器上大包偶发超时）。
 WORKDIR /app/server
-RUN apk add --no-cache \
-      --repository=https://mirrors.aliyun.com/alpine/${ALPINE_BRANCH}/main \
-      --repository=https://mirrors.aliyun.com/alpine/${ALPINE_BRANCH}/community \
-      gcc musl-dev
+RUN set -e; \
+    V="$(cut -d. -f1,2 /etc/alpine-release)"; \
+    printf 'https://mirrors.aliyun.com/alpine/v%s/main\nhttps://mirrors.aliyun.com/alpine/v%s/community\n' "$V" "$V" > /etc/apk/repositories; \
+    for i in 1 2 3; do \
+      if apk add --no-cache gcc musl-dev; then break; fi; \
+      echo "apk add failed (attempt $i)"; \
+      if [ "$i" = "3" ]; then exit 1; fi; \
+      sleep 5; \
+    done
 ENV GOPROXY=https://goproxy.cn,direct
 COPY server/go.mod server/go.sum ./
 RUN go mod download

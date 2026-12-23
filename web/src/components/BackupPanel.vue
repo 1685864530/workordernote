@@ -98,8 +98,14 @@
             <p class="mt-0.5 text-[11px] text-muted-foreground">{{ formatTime(file.modified_at) }} · {{ formatSize(file.size) }}</p>
           </div>
           <button
+            class="shrink-0 rounded-lg border border-border px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-brand-400/70 hover:text-brand-600 disabled:opacity-50 dark:hover:text-brand-300"
+            :disabled="!!downloadingFile"
+            data-backup-download
+            @click="downloadOne(file.name)"
+          >{{ downloadingFile === file.name ? '下载中…' : '下载' }}</button>
+          <button
             class="shrink-0 rounded-lg border border-border px-2.5 py-1 text-[11px] font-medium text-foreground transition-colors hover:border-rose-400/60 hover:text-rose-500 disabled:opacity-50"
-            :disabled="restoring"
+            :disabled="restoring || !!downloadingFile"
             data-backup-restore
             @click="askRestore(file.name)"
           >恢复</button>
@@ -107,7 +113,7 @@
       </div>
 
       <p class="mt-2.5 text-[11px] leading-5 text-muted-foreground">
-        只列出本机备份；WebDAV 上的备份可先下载，再用「上传并恢复」。恢复前会自动在本机目录生成一份安全备份；
+        只列出本机备份；每份都可以点「下载」保存到本地，WebDAV 上的备份可先下载，再用「上传并恢复」。恢复前会自动在本机目录生成一份安全备份；
         恢复后如提示未登录，请用备份里的账号重新登录。
       </p>
       <p v-if="restoreNotice" class="mt-2 font-medium" :class="restoreNoticeOk ? 'text-emerald-600 dark:text-emerald-400' : 'text-destructive'" data-backup-restore-notice>
@@ -177,7 +183,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { browseLocalBackup, getBackupStatus, listBackupFiles, restoreBackup, runBackup, uploadRestore } from '../api/backup'
+import { browseLocalBackup, downloadBackup, getBackupStatus, listBackupFiles, restoreBackup, runBackup, uploadRestore } from '../api/backup'
 import type { LocalBackupDir } from '../api/backup'
 import { getSystemConfigMeta, updateConfig } from '../api/config'
 import type { BackupFile, BackupStatus } from '../api/backup'
@@ -204,6 +210,7 @@ const filesLoading = ref(false)
 const restoreNotice = ref('')
 const restoreNoticeOk = ref(true)
 const restoring = ref(false)
+const downloadingFile = ref('')
 const confirmOpen = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
 type RestoreTarget = { kind: 'local'; name: string } | { kind: 'upload'; file: File }
@@ -390,6 +397,41 @@ async function runNow() {
     notice.value = err.response?.data?.message || '备份失败，请检查目录与 WebDAV 设置'
   } finally {
     running.value = false
+  }
+}
+
+async function downloadOne(name: string) {
+  if (downloadingFile.value) return
+  downloadingFile.value = name
+  restoreNotice.value = ''
+  try {
+    const res = await downloadBackup(name)
+    const blob = res.data instanceof Blob ? res.data : new Blob([res.data])
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  } catch (err: any) {
+    const data = err?.response?.data
+    let message = '下载失败，请检查备份文件是否还在'
+    if (data instanceof Blob) {
+      try {
+        const parsed = JSON.parse(await data.text())
+        if (parsed?.message) message = parsed.message
+      } catch {
+        // 非 JSON 错误体时沿用兜底文案
+      }
+    } else if (data?.message) {
+      message = data.message
+    }
+    restoreNoticeOk.value = false
+    restoreNotice.value = message
+  } finally {
+    downloadingFile.value = ''
   }
 }
 
