@@ -26,13 +26,19 @@ ARG BUILD_TIME=unknown
 ARG GIT_COMMIT=unknown
 
 FROM node:20-alpine AS frontend-builder
+# 2C2G 轻量服务器上 npm/vite 默认堆上限过高，和 Go 构建并发时会把内存打满。
+ENV NODE_OPTIONS=--max-old-space-size=768
 WORKDIR /app/web
 COPY web/package*.json ./
-RUN npm config set registry https://registry.npmmirror.com && npm ci
+RUN npm config set registry https://registry.npmmirror.com && npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
 FROM golang:1.26-alpine AS backend-builder
+# 让 backend-builder 依赖 frontend-builder：BuildKit 默认会并行跑两个独立阶段，
+# 在 2 核 2G 上等于同时跑 npm build 和 Go 编译，CPU/内存双满直接卡死。复制一个
+# 构建产物文件建立依赖后，两个阶段改为先后执行（磁盘/内存峰值显著下降）。
+COPY --from=frontend-builder /app/web/dist/index.html /tmp/frontend-index.html
 # 不要写死 Alpine 分支：golang:1.26-alpine 现在基于 Alpine 3.25（默认源是
 # cdn.alpinelinux.org，国内常 TLS 失败）；写死 v3.24 会和镜像自带的 v3.25
 # 默认源混用。这里在构建时读 /etc/alpine-release，把 /etc/apk/repositories
@@ -47,7 +53,7 @@ RUN set -e; \
       if [ "$i" = "3" ]; then exit 1; fi; \
       sleep 5; \
     done
-ENV GOPROXY=https://goproxy.cn,direct
+ENV GOPROXY=https://goproxy.cn,direct GOMAXPROCS=1
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
@@ -58,7 +64,7 @@ COPY server/ ./
 ARG VERSION
 ARG BUILD_TIME
 ARG GIT_COMMIT
-RUN CGO_ENABLED=1 GOOS=linux go build \
+RUN CGO_ENABLED=1 GOOS=linux go build -p 1 \
 	  -ldflags "-X smallgo/server/version.Version=${VERSION} -X smallgo/server/version.BuildTime=${BUILD_TIME} -X smallgo/server/version.GitCommit=${GIT_COMMIT} -X smallgo/server/version.AppName=工作序记" \
 	  -o /out/reminder .
 
