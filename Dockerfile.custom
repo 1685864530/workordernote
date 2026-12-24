@@ -53,7 +53,7 @@ RUN set -e; \
       if [ "$i" = "3" ]; then exit 1; fi; \
       sleep 5; \
     done
-ENV GOPROXY=https://goproxy.cn,direct GOMAXPROCS=1
+ENV GOPROXY=https://goproxy.cn,direct GOMAXPROCS=1 GOMEMLIMIT=640MiB GOGC=50
 COPY server/go.mod server/go.sum ./
 RUN go mod download
 COPY server/ ./
