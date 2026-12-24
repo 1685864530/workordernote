@@ -203,6 +203,119 @@ func TestNormalizeCaptureDraft(t *testing.T) {
 	})
 }
 
+func TestCaptureClockAndRepeatFromText(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, noteLocation()) // 周四中午
+	loc := now.Location()
+
+	t.Run("daily 09:05 corrects 09:50 and rolls to tomorrow", func(t *testing.T) {
+		got := normalizeCaptureDraftForSource(captureJSON{
+			Type: "todo", Title: "吃药", Date: "2026-12-24", Time: "09:50", Repeat: "none",
+		}, "每天早上九点五分提醒我吃药", "每天早上九点五分提醒我吃药", now)
+		if got.RepeatRule != "daily" || got.Missing != "" || got.StartAt == nil {
+			t.Fatalf("unexpected: %+v", got)
+		}
+		want := time.Date(2026, 12, 25, 9, 5, 0, 0, loc)
+		if !got.StartAt.Equal(want) {
+			t.Fatalf("start = %v, want %v", got.StartAt, want)
+		}
+	})
+
+	t.Run("weekly Monday missing clock asks time only", func(t *testing.T) {
+		got := normalizeCaptureDraftForSource(captureJSON{
+			Type: "todo", Title: "联系下一期授课人", Repeat: "none",
+		}, "每周一提醒我应知应会联系下一期授课人", "每周一提醒我应知应会联系下一期授课人", now)
+		if got.RepeatRule != "weekly" || got.Missing != CaptureMissingTime || got.StartAt != nil {
+			t.Fatalf("unexpected: %+v", got)
+		}
+	})
+
+	t.Run("weekly Monday with clock anchors next Monday", func(t *testing.T) {
+		got := normalizeCaptureDraftForSource(captureJSON{
+			Type: "todo", Title: "联系授课人", Repeat: "none",
+		}, "每周一上午九点提醒我联系授课人", "每周一上午九点提醒我联系授课人", now)
+		if got.RepeatRule != "weekly" || got.Missing != "" || got.StartAt == nil {
+			t.Fatalf("unexpected: %+v", got)
+		}
+		want := time.Date(2026, 12, 28, 9, 0, 0, 0, loc)
+		if !got.StartAt.Equal(want) {
+			t.Fatalf("start = %v, want %v", got.StartAt, want)
+		}
+	})
+
+	t.Run("daily evening today stays today", func(t *testing.T) {
+		got := normalizeCaptureDraftForSource(captureJSON{
+			Type: "todo", Title: "吃药", Date: "2026-12-24", Time: "19:00", Repeat: "none",
+		}, "每天晚上七点提醒我吃药", "每天晚上七点提醒我吃药", now)
+		if got.RepeatRule != "daily" || got.Missing != "" || got.StartAt == nil {
+			t.Fatalf("unexpected: %+v", got)
+		}
+		want := time.Date(2026, 12, 24, 19, 0, 0, 0, loc)
+		if !got.StartAt.Equal(want) {
+			t.Fatalf("start = %v, want %v", got.StartAt, want)
+		}
+	})
+}
+
+func TestClassifyCaptureBatchMixedRepeatsFromClauses(t *testing.T) {
+	db := newTestDB(t)
+	upstream := newStubUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		content := `{"items":[
+			{"type":"todo","title":"吃药","notes":"每天早上九点五分提醒我吃药","date":"2026-12-24","time":"09:50","repeat":"none"},
+			{"type":"todo","title":"联系下一期授课人","notes":"每周一提醒我应知应会联系下一期授课人","date":"","time":"","repeat":"none"},
+			{"type":"todo","title":"吃药","notes":"每天晚上七点提醒我吃药","date":"2026-12-24","time":"19:00","repeat":"none"}
+		]}`
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"model":   "cloud-model",
+			"choices": []map[string]interface{}{{"message": map[string]interface{}{"content": content}}},
+			"usage":   map[string]int{"prompt_tokens": 80, "completion_tokens": 40},
+		})
+	})
+	saveComplete(t, db, upstream.URL+"/v1", settingsInput{Provider: "custom", Model: "cloud-model", TimeoutSeconds: 30})
+
+	original := "帮我创建待办，1.每天早上九点五分提醒我吃药，2.每周一提醒我应知应会联系下一期授课人，3.每天晚上七点提醒我吃药"
+	batch, err := ClassifyCaptureBatch(db, 7, original, nil)
+	if err != nil || batch.Fallback || len(batch.Items) != 3 {
+		t.Fatalf("应拆出 3 条：batch=%+v err=%v", batch, err)
+	}
+	if batch.Items[0].RepeatRule != "daily" || batch.Items[0].StartAt == nil || batch.Items[0].StartAt.Minute() != 5 || batch.Items[0].StartAt.Hour() != 9 {
+		t.Fatalf("第 1 条应为每天 09:05：%+v", batch.Items[0])
+	}
+	if batch.Items[1].RepeatRule != "weekly" || batch.Items[1].Missing != CaptureMissingTime || batch.Items[1].StartAt != nil {
+		t.Fatalf("第 2 条应为每周一缺几点：%+v", batch.Items[1])
+	}
+	if batch.Items[2].RepeatRule != "daily" || batch.Items[2].StartAt == nil || batch.Items[2].StartAt.Hour() != 19 {
+		t.Fatalf("第 3 条应为每天 19:00：%+v", batch.Items[2])
+	}
+}
+
+func TestClassifyCaptureBatchRetriesOnUnparseableOutput(t *testing.T) {
+	db := newTestDB(t)
+	calls := 0
+	upstream := newStubUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		content := "好的，我帮你整理一下"
+		if calls > 1 {
+			content = `{"items":[{"type":"todo","title":"吃药","date":"2099-01-02","time":"09:00","repeat":"none"}]}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"model":   "cloud-model",
+			"choices": []map[string]interface{}{{"message": map[string]interface{}{"content": content}}},
+			"usage":   map[string]int{"prompt_tokens": 80, "completion_tokens": 20},
+		})
+	})
+	saveComplete(t, db, upstream.URL+"/v1", settingsInput{Provider: "custom", Model: "cloud-model", TimeoutSeconds: 30})
+
+	batch, err := ClassifyCaptureBatch(db, 7, "明天九点提醒我吃药", nil)
+	if err != nil || batch.Fallback || len(batch.Items) != 1 {
+		t.Fatalf("第二次应解析成功：%+v err=%v", batch, err)
+	}
+	if calls != 2 {
+		t.Fatalf("解析失败应重试一次，实际调用 %d 次", calls)
+	}
+}
+
 func TestClassifyCaptureUsesStubModel(t *testing.T) {
 	db := newTestDB(t)
 	var requestBody map[string]interface{}

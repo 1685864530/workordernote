@@ -218,15 +218,20 @@ func processQQCapture(db *gorm.DB, userID uint, content string, now time.Time) s
 	sess := qqTakeSession(userID, now)
 	var batch QuickCaptureBatch
 	var combined string
+	var modelInput string
 
 	switch {
 	case sess == nil:
 		combined = content
-		batch = runQuickCapture(db, userID, combined, nil)
+		modelInput = content
+		batch = runQuickCapture(db, userID, modelInput, nil)
 	case sess.Stage == qqCaptureClarifyStage:
-		combined = sess.Text + "\n补充：" + content
+		// 原文只用于兜底 notes/会话保存；送给模型的只有最新这一句 + 上一版草稿 hint，
+		// 避免把旧原文反复拼接导致模型输出跑偏。
+		combined = sess.Text
+		modelInput = content
 		hint := sess.Draft
-		batch = runQuickCapture(db, userID, combined, &hint)
+		batch = runQuickCapture(db, userID, modelInput, &hint)
 	case sess.Stage == qqCaptureConfirmingStage:
 		if qqIsConfirmText(content) {
 			qqClearSession(userID)
@@ -246,13 +251,19 @@ func processQQCapture(db *gorm.DB, userID uint, content string, now time.Time) s
 			return qqCaptureCancelledText
 		}
 		// 其余文本按「修改/补充」处理：合并后重抽，再次复述确认，绝不直接落库。
-		combined = sess.Text + "\n修改：" + content
+		combined = sess.Text
+		modelInput = content
 		hint := sess.Draft
-		batch = runQuickCapture(db, userID, combined, &hint)
+		batch = runQuickCapture(db, userID, modelInput, &hint)
 	default:
 		qqClearSession(userID)
 		combined = content
-		batch = runQuickCapture(db, userID, combined, nil)
+		modelInput = content
+		batch = runQuickCapture(db, userID, modelInput, nil)
+	}
+	if batch.Fallback && len(batch.Items) == 1 && combined != modelInput {
+		// 修改/补充阶段模型不可用时，兜底记事的原文仍保留最初整段话，而不是只记一句「补充」。
+		batch = fallbackQuickCaptureBatch(combined)
 	}
 
 	batch = normalizeQuickCaptureBatch(batch, combined)
@@ -462,7 +473,7 @@ func qqConfirmSummary(draft QuickCaptureResult) string {
 			b.WriteString("（未设结束时间，可在网页里补充）\n")
 		}
 		if draft.RepeatRule != "none" {
-			fmt.Fprintf(&b, "重复：%s\n", qqRepeatLabel(draft.RepeatRule))
+			fmt.Fprintf(&b, "重复：%s\n", qqDraftRepeatLabel(draft))
 		}
 		b.WriteString("回复「确认」创建；回复「取消」放弃；也可以直接补充或修改时间。")
 		return b.String()
@@ -470,7 +481,7 @@ func qqConfirmSummary(draft QuickCaptureResult) string {
 		var b strings.Builder
 		fmt.Fprintf(&b, "将创建待办：%s\n提醒时间：%s\n", draft.Title, formatQQCaptureTime(*draft.StartAt))
 		if draft.RepeatRule != "none" {
-			fmt.Fprintf(&b, "重复：%s\n", qqRepeatLabel(draft.RepeatRule))
+			fmt.Fprintf(&b, "重复：%s\n", qqDraftRepeatLabel(draft))
 		}
 		b.WriteString("回复「确认」创建；回复「取消」放弃；也可以直接补充或修改时间。")
 		return b.String()
@@ -490,7 +501,9 @@ func qqClarifyQuestionBatch(items []QuickCaptureResult, missing []int, now time.
 			kind = "计划"
 		}
 		fmt.Fprintf(&b, "%d. [%s] %s", idx+1, kind, draft.Title)
-		if draft.StartAt != nil && draft.StartAt.Before(now.Add(-time.Minute)) {
+		if repeat := qqDraftRepeatLabel(draft); repeat != "" {
+			fmt.Fprintf(&b, "（%s，还缺具体几点）", repeat)
+		} else if draft.StartAt != nil && draft.StartAt.Before(now.Add(-time.Minute)) {
 			fmt.Fprintf(&b, "（原来说的 %s 已经过了）", formatQQCaptureTime(*draft.StartAt))
 		}
 		b.WriteString("\n")
@@ -516,7 +529,7 @@ func qqConfirmSummaryBatch(batch QuickCaptureBatch) string {
 }
 
 func qqDraftSummaryLine(item QuickCaptureResult) string {
-	repeat := qqRepeatLabel(item.RepeatRule)
+	repeat := qqDraftRepeatLabel(item)
 	switch item.Type {
 	case "note":
 		notes := strings.Join(strings.Fields(item.Notes), " ")
@@ -647,6 +660,24 @@ func qqRepeatLabel(rule string) string {
 		return "每年"
 	}
 	return ""
+}
+
+// qqDraftRepeatLabel 在确认页把重复规则写具体：每周一 / 每月 15 号。
+func qqDraftRepeatLabel(item QuickCaptureResult) string {
+	if item.RepeatRule == "" || item.RepeatRule == "none" {
+		return ""
+	}
+	if item.StartAt != nil {
+		t := item.StartAt.In(shanghai())
+		switch item.RepeatRule {
+		case "weekly":
+			names := [...]string{"日", "一", "二", "三", "四", "五", "六"}
+			return "每周" + names[int(t.Weekday())%7]
+		case "monthly":
+			return fmt.Sprintf("每月 %d 号", t.Day())
+		}
+	}
+	return qqRepeatLabel(item.RepeatRule)
 }
 
 func normalizeQQReply(s string) string {

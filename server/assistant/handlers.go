@@ -92,7 +92,10 @@ func handleChat(db *gorm.DB) gin.HandlerFunc {
 		started := time.Now()
 		settings := loadSettings(db)
 		userID := c.GetUint("userID")
-		systemPrompt := personalizePrompt(effectiveSystemPrompt(db, userID, settings.SystemPrompt), assistantName(db, userID))
+		name := assistantName(db, userID)
+		personalPrompt := personalizePrompt(effectiveSystemPrompt(db, userID, settings.SystemPrompt), name)
+		// 能力卡由服务端固定注入，个人提示词只作为偏好追加，不能覆盖能力边界。
+		systemPrompt := composeSystemPrompt(personalPrompt, name, started)
 		active := settings.active()
 		thinkingMode := settings.ThinkingMode
 		if strings.TrimSpace(body.Thinking) != "" {

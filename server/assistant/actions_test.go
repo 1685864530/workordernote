@@ -386,5 +386,111 @@ func TestHandleChatCreateMultipleMissingTimeThenComplete(t *testing.T) {
 	}
 }
 
+func TestHandleChatMixedRepeatsAsksOnlyForMissingClock(t *testing.T) {
+	resetPendingActionsForTest()
+	t.Cleanup(resetPendingActionsForTest)
+	initialReply := `{"items":[
+		{"type":"todo","title":"吃药","notes":"每天早上九点五分提醒我吃药","date":"","time":"09:50","repeat":"none"},
+		{"type":"todo","title":"联系下一期授课人","notes":"每周一提醒我应知应会联系下一期授课人","date":"","time":"","repeat":"none"},
+		{"type":"todo","title":"吃药","notes":"每天晚上七点提醒我吃药","date":"","time":"19:00","repeat":"none"}
+	]}`
+	_, baseURL := stubChat(t, initialReply)
+	db := newTestDB(t)
+	saveComplete(t, db, baseURL, settingsInput{})
+	prev := setActionProviderForTest(&ActionProvider{
+		Query: func(_ *gorm.DB, _ uint, req ActionQueryRequest) (ActionQueryResult, error) {
+			return ActionQueryResult{Kind: req.Kind}, nil
+		},
+		Create: func(_ *gorm.DB, _ uint, in ActionCreateRequest, _ string) (ActionCreateResult, error) {
+			return ActionCreateResult{ID: 1, Type: in.Type, Title: in.Title, StartAt: in.StartAt}, nil
+		},
+	})
+	t.Cleanup(func() { setActionProviderForTest(prev) })
+
+	msg := `{"messages":[{"role":"user","content":"帮我创建待办，1.每天早上九点五分提醒我吃药，2.每周一提醒我应知应会联系下一期授课人，3.每天晚上七点提醒我吃药"}]}`
+	status, parsed := postJSON(t, handleChat(db), msg)
+	if status != http.StatusOK {
+		t.Fatalf("期望 200，实际 %d（%v）", status, parsed)
+	}
+	reply := asString(dataOf(t, parsed)["reply"])
+	for _, want := range []string{"有 1 条记录还缺时间", "联系下一期授课人（每周一，还缺具体几点）", "其余 2 条已经整理好了"} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("回复应包含 %q：\n%s", want, reply)
+		}
+	}
+	if strings.Contains(reply, "已经过了") {
+		t.Fatalf("每日重复任务不应被当成已过期一次性任务：\n%s", reply)
+	}
+	if strings.Contains(reply, "[待办] 吃药") {
+		t.Fatalf("已经识别出每天 09:05 和 19:00 的吃药不应再被追问：\n%s", reply)
+	}
+}
+
+func TestHandleChatClarificationSendsOnlyLatestAndReadableHint(t *testing.T) {
+	resetPendingActionsForTest()
+	t.Cleanup(resetPendingActionsForTest)
+	initialReply := `{"items":[
+		{"type":"todo","title":"吃药","date":"","time":"09:50","repeat":"none"},
+		{"type":"todo","title":"联系下一期授课人","date":"","time":"","repeat":"none"},
+		{"type":"todo","title":"吃药","date":"","time":"19:00","repeat":"none"}
+	]}`
+	secondReply := `{"items":[
+		{"type":"todo","title":"吃药","date":"","time":"09:05","repeat":"daily"},
+		{"type":"todo","title":"联系下一期授课人","date":"","time":"09:00","repeat":"weekly"},
+		{"type":"todo","title":"吃药","date":"","time":"19:00","repeat":"daily"}
+	]}`
+	seq, baseURL := stubChat(t, initialReply, secondReply)
+	db := newTestDB(t)
+	saveComplete(t, db, baseURL, settingsInput{})
+	var created []ActionCreateRequest
+	prev := setActionProviderForTest(&ActionProvider{
+		Query: func(_ *gorm.DB, _ uint, req ActionQueryRequest) (ActionQueryResult, error) {
+			return ActionQueryResult{Kind: req.Kind}, nil
+		},
+		Create: func(_ *gorm.DB, _ uint, in ActionCreateRequest, _ string) (ActionCreateResult, error) {
+			created = append(created, in)
+			return ActionCreateResult{ID: uint(len(created)), Type: in.Type, Title: in.Title, StartAt: in.StartAt}, nil
+		},
+	})
+	t.Cleanup(func() { setActionProviderForTest(prev) })
+
+	original := "帮我创建待办，1.每天早上九点五分提醒我吃药，2.每周一提醒我应知应会联系下一期授课人，3.每天晚上七点提醒我吃药"
+	_, parsed := postJSON(t, handleChat(db), fmt.Sprintf(`{"messages":[{"role":"user","content":%q}]}`, original))
+	if reply := asString(dataOf(t, parsed)["reply"]); !strings.Contains(reply, "有 1 条记录还缺时间") {
+		t.Fatalf("第一次应只追问缺几点的条目：\n%s", reply)
+	}
+	clarify := "吃药是每天早上九点五分重复提醒，联系应知应会下一期授课人需要每周一上午九点提醒我"
+	_, parsed = postJSON(t, handleChat(db), fmt.Sprintf(`{"messages":[{"role":"user","content":%q}]}`, clarify))
+	reply := asString(dataOf(t, parsed)["reply"])
+	for _, want := range []string{
+		"将创建以下 3 条记录",
+		"[待办] 吃药 — 提醒时间：",
+		"重复：每天",
+		"[待办] 联系下一期授课人 — 提醒时间：",
+		"重复：每周一",
+	} {
+		if !strings.Contains(reply, want) {
+			t.Fatalf("确认文案应包含 %q：\n%s", want, reply)
+		}
+	}
+	if len(seq.bodies) < 2 {
+		t.Fatalf("应调用模型两次，实际 %d", len(seq.bodies))
+	}
+	sys := seq.bodies[1].Messages[0].Content
+	if !strings.Contains(sys, "上一版草稿") || !strings.Contains(sys, "[1] 待办 标题：吃药") || !strings.Contains(sys, "repeat=weekly") {
+		t.Fatalf("第二次请求应带可读的编号草稿：\n%s", sys)
+	}
+	user := seq.bodies[1].Messages[1].Content
+	if !strings.Contains(user, clarify) {
+		t.Fatalf("第二次请求应包含用户最新补充：\n%s", user)
+	}
+	if strings.Contains(user, "帮我创建待办") {
+		t.Fatalf("补充阶段不应再把最初整段原文拼进 user 消息：\n%s", user)
+	}
+	if len(created) != 0 {
+		t.Fatalf("确认前不能创建，实际 %d 条", len(created))
+	}
+}
+
 // 确保 json 包被使用（stub 捕获 chatRequest 时用的辅助场景）。
 var _ = json.Marshal

@@ -545,6 +545,36 @@ func repeatRuleLabel(rule string) string {
 	return ""
 }
 
+// webDraftRepeatLabel 把重复规则写成确认页能核对的具体说法：每周一 / 每月 15 号。
+func webDraftRepeatLabel(draft CaptureResult) string {
+	rule := strings.TrimSpace(draft.RepeatRule)
+	if rule == "" || rule == "none" {
+		return ""
+	}
+	if draft.StartAt != nil {
+		loc := noteLocation()
+		t := draft.StartAt.In(loc)
+		switch rule {
+		case "weekly":
+			return "每周" + weekdayCNVerbose(t.Weekday())
+		case "monthly":
+			return fmt.Sprintf("每月 %d 号", t.Day())
+		}
+	}
+	if rule == "weekly" {
+		// 还缺具体几点时 StartAt 为空，仍尽量从这一条的原句/标题里认出「每周一」。
+		if wd, ok := parseUniqueCaptureWeeklyWeekday(draft.Notes + " " + draft.Title); ok {
+			return "每周" + weekdayCNVerbose(wd)
+		}
+	}
+	return repeatRuleLabel(rule)
+}
+
+func weekdayCNVerbose(w time.Weekday) string {
+	names := [...]string{"日", "一", "二", "三", "四", "五", "六"}
+	return names[int(w)%7]
+}
+
 func formatActionTime(t time.Time) string {
 	return t.In(noteLocation()).Format("2006-01-02 15:04")
 }
@@ -792,30 +822,33 @@ func startCreateAction(db *gorm.DB, userID uint, text string, hint *CaptureBatch
 		if err != nil {
 			logger.Warn("assistant-action: 整理失败（user=%d）：%v", userID, err)
 		}
+		if batch.Unavailable {
+			return "模型暂时没有响应（调用失败或超时），这次没有创建任何记录。请稍后再发一次，或先到对应页面手动新建。"
+		}
 		return "这次没能把这句话整理成待办/计划/记事（模型没有返回可用结果）。可以换个说法再发一次；也可以到对应页面手动新建。"
 	}
 	return applyCreateBatch(db, userID, batch.Items, text, nil, now)
 }
 
 func continueCreateAction(db *gorm.DB, userID uint, p *pendingAction, text string, settings Settings, now time.Time) string {
-	combined := p.Text
-	if p.Stage == "need_time" {
-		combined += "\n补充：" + text
-	} else {
-		combined += "\n修改：" + text
-	}
 	if !settings.active() {
 		savePendingAction(userID, p)
 		return "模型现在不可用，没法更新这些草稿；稍后再试，或回复「取消」放弃。"
 	}
+	// 只把用户最新这一句交给模型，上一版完整草稿通过 hint 提供：之前把 p.Text（含
+	// 第一次整段原话）再拼上「补充：/修改：」会让模型看到重复且带冲突的上下文，容易
+	// 输出非 JSON 后落入「没太理解」兜底。原文仍保留在 p.Text 里供后续轮次/提示使用。
 	hint := &CaptureBatchResult{Items: p.Drafts}
-	res, err := ClassifyCaptureBatch(db, userID, combined, hint)
+	res, err := ClassifyCaptureBatch(db, userID, text, hint)
 	if err != nil || res.Fallback || len(res.Items) == 0 {
 		// 保留原草稿，让用户重新说清楚，不丢已经识别好的信息。
 		savePendingAction(userID, p)
-		return "这次没太理解要改什么，可以再说具体一点（例如「改成明天早上九点」）；或者回复「取消」放弃。"
+		if res.Unavailable {
+			return "模型暂时没有响应（调用失败或超时），草稿我已经保留；请稍后把刚才那句再发一次，或回复「取消」放弃。"
+		}
+		return "这次没太理解要改什么，可以再说具体一点（例如「第1条改成每天早上九点五分」）；或者回复「取消」放弃。"
 	}
-	return applyCreateBatch(db, userID, res.Items, combined, p, now)
+	return applyCreateBatch(db, userID, res.Items, p.Text, p, now)
 }
 
 func applyCreateBatch(db *gorm.DB, userID uint, rawItems []CaptureResult, text string, prev *pendingAction, now time.Time) string {
@@ -876,7 +909,9 @@ func webClarifyQuestionBatch(drafts []CaptureResult, missing []int, now time.Tim
 			kind = "计划"
 		}
 		fmt.Fprintf(&b, "%d. [%s] %s", idx+1, kind, draft.Title)
-		if draft.StartAt != nil && draft.StartAt.Before(now.Add(-time.Minute)) {
+		if repeat := webDraftRepeatLabel(draft); repeat != "" {
+			fmt.Fprintf(&b, "（%s，还缺具体几点）", repeat)
+		} else if draft.StartAt != nil && draft.StartAt.Before(now.Add(-time.Minute)) {
 			fmt.Fprintf(&b, "（原来说的 %s 已经过了）", formatActionTime(*draft.StartAt))
 		}
 		b.WriteString("\n")
@@ -894,6 +929,9 @@ func webClarifyQuestion(draft CaptureResult, now time.Time) string {
 		title = "这条记录"
 	}
 	past := draft.StartAt != nil && draft.StartAt.Before(now.Add(-time.Minute))
+	if repeat := webDraftRepeatLabel(draft); repeat != "" && draft.StartAt == nil {
+		return fmt.Sprintf("收到：%s（%s）。具体几点提醒？比如「早上九点」或「上午十点」。", title, repeat)
+	}
 	switch draft.Type {
 	case CaptureTypePlan:
 		if past {
@@ -922,7 +960,7 @@ func webConfirmSummaryBatch(drafts []CaptureResult) string {
 }
 
 func webDraftSummaryLine(draft CaptureResult) string {
-	repeat := repeatRuleLabel(draft.RepeatRule)
+	repeat := webDraftRepeatLabel(draft)
 	switch draft.Type {
 	case CaptureTypeNote:
 		preview := notePreview(draft.Notes)
@@ -949,7 +987,7 @@ func webDraftSummaryLine(draft CaptureResult) string {
 }
 
 func webConfirmSummary(draft CaptureResult) string {
-	repeat := repeatRuleLabel(draft.RepeatRule)
+	repeat := webDraftRepeatLabel(draft)
 	switch draft.Type {
 	case CaptureTypeNote:
 		return fmt.Sprintf("将创建记事：%s\n内容：%s\n\n回复「确认」保存；回复「取消」放弃（10 分钟内有效）。", draft.Title, draft.Notes)
@@ -1052,13 +1090,13 @@ func executeOneCreate(db *gorm.DB, userID uint, draft CaptureResult, originClien
 		if res.EndAt != nil {
 			reply += " · 结束 " + formatActionTime(*res.EndAt)
 		}
-		if repeat := repeatRuleLabel(draft.RepeatRule); repeat != "" {
+		if repeat := webDraftRepeatLabel(draft); repeat != "" {
 			reply += " · 重复：" + repeat
 		}
 		return reply, nil
 	default:
 		reply := fmt.Sprintf("已创建待办：%s · 提醒 %s", res.Title, formatActionTime(*res.StartAt))
-		if repeat := repeatRuleLabel(draft.RepeatRule); repeat != "" {
+		if repeat := webDraftRepeatLabel(draft); repeat != "" {
 			reply += " · 重复：" + repeat
 		}
 		return reply, nil

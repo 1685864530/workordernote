@@ -559,8 +559,10 @@ func TestChatHandlerPrependsServerSideSystemPrompt(t *testing.T) {
 	if data["reply"] != "收到" {
 		t.Errorf("reply 不对：%v", data["reply"])
 	}
-	if len(gotMessages) != 2 || gotMessages[0].Role != "system" || gotMessages[0].Content != "你是小秘" {
-		t.Errorf("应当由服务端在最前面插入系统提示词，实际上游收到 %+v", gotMessages)
+	if len(gotMessages) != 2 || gotMessages[0].Role != "system" ||
+		!strings.Contains(gotMessages[0].Content, "【小秘能力卡】") ||
+		!strings.Contains(gotMessages[0].Content, "你是小秘") {
+		t.Errorf("应当由服务端在最前面插入「能力卡 + 个人提示词」，实际上游收到 %+v", gotMessages)
 	}
 }
 
@@ -861,8 +863,10 @@ func TestSystemPromptIsPerUser(t *testing.T) {
 	saveComplete(t, db, upstream.URL, settingsInput{})
 	status, _ = callAs(t, handleChat(db), http.MethodPost, "/api/assistant/chat",
 		`{"messages":[{"role":"user","content":"你好"}]}`, 7)
-	if status != http.StatusOK || len(gotMessages) == 0 || gotMessages[0].Content != "只对我生效的人设" {
-		t.Errorf("对话应当带上我自己的系统提示词，实际 %d %+v", status, gotMessages)
+	if status != http.StatusOK || len(gotMessages) == 0 ||
+		!strings.Contains(gotMessages[0].Content, "【小秘能力卡】") ||
+		!strings.Contains(gotMessages[0].Content, "只对我生效的人设") {
+		t.Errorf("对话应当带上能力卡 + 我自己的系统提示词，实际 %d %+v", status, gotMessages)
 	}
 
 	long := strings.Repeat("字", maxUserPromptRunes+1)

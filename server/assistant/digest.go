@@ -3,6 +3,7 @@ package assistant
 import (
 	"errors"
 	"strings"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -137,7 +138,7 @@ func lastUserText(messages []Message) string {
 // 服务端随后还会用 validateGrounding 复核，不通过就重答或退回数据草稿。
 func digestSystemPrompt(base string, digest WorkDigestResult) string {
 	if strings.TrimSpace(base) == "" {
-		base = defaultSystemPrompt
+		base = buildCapabilityCard(time.Now(), "")
 	}
 	return base + "\n\n" + digest.Markdown + "\n\n" + groundingRules
 }
