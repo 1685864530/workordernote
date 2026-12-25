@@ -76,11 +76,34 @@ type ActionCreateResult struct {
 	EndAt    *time.Time
 }
 
-// ActionProvider 是注入的三类动作函数。为 nil 表示数据模块没装配，对应请求会回落普通对话。
+type ActionUpdateRequest struct {
+	ID       uint
+	TargetAt *time.Time
+	Skip     bool
+}
+
+type ActionUpdateResult struct {
+	ID         uint
+	Title      string
+	StartAt    *time.Time
+	EndAt      *time.Time
+	DueAt      *time.Time
+	RepeatRule string
+	Skipped    bool
+}
+
+type ActionDeleteResult struct {
+	ID    uint
+	Title string
+}
+
+// ActionProvider 是注入的动作函数。为 nil 表示数据模块没装配，对应请求会回落普通对话。
 type ActionProvider struct {
 	Query    func(db *gorm.DB, userID uint, req ActionQueryRequest) (ActionQueryResult, error)
 	Complete func(db *gorm.DB, userID, reminderID uint, originClientID string) (ActionCompleteResult, error)
 	Create   func(db *gorm.DB, userID uint, in ActionCreateRequest, originClientID string) (ActionCreateResult, error)
+	Update   func(db *gorm.DB, userID uint, in ActionUpdateRequest, originClientID string) (ActionUpdateResult, error)
+	Delete   func(db *gorm.DB, userID, reminderID uint, originClientID string) (ActionDeleteResult, error)
 }
 
 var actionProvider *ActionProvider

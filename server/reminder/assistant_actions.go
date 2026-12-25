@@ -85,6 +85,23 @@ type AssistantCreateInfo struct {
 	EndAt    *time.Time
 }
 
+// AssistantUpdateInput 是小秘改期/跳过本次的输入。
+type AssistantUpdateInput struct {
+	ID       uint
+	TargetAt *time.Time
+	Skip     bool
+}
+
+type AssistantUpdateInfo struct {
+	ID         uint
+	Title      string
+	StartAt    *time.Time
+	EndAt      *time.Time
+	DueAt      *time.Time
+	RepeatRule string
+	Skipped    bool
+}
+
 const (
 	assistantQueryKindTodos     = "todos"
 	assistantQueryKindPlans     = "plans"
@@ -116,15 +133,23 @@ func QueryForAssistant(db *gorm.DB, userID uint, opts AssistantQueryOptions, now
 
 func queryAssistantTasks(db *gorm.DB, userID uint, opts AssistantQueryOptions, now time.Time) (AssistantQueryResult, error) {
 	kind := strings.TrimSpace(opts.Kind)
+	loc := now.Location()
+	from, to, all, overdueOnly, anyFilter := assistantTaskQueryFilter(opts, now, loc)
 	view := "all"
 	label := "未完成提醒"
 	switch kind {
 	case assistantQueryKindTodos:
 		view = "today"
 		label = "待办（未完成）"
+		if all || anyFilter {
+			view = "all"
+		}
 	case assistantQueryKindPlans:
 		view = "planned"
 		label = "计划（未完成）"
+		if all || anyFilter {
+			view = "all"
+		}
 	}
 	var listIDs []uint
 	if opts.ListID > 0 {
@@ -134,6 +159,37 @@ func queryAssistantTasks(db *gorm.DB, userID uint, opts AssistantQueryOptions, n
 	if err != nil {
 		return AssistantQueryResult{}, err
 	}
+	// 在服务端统一做类别与时间窗口过滤，保证「今天/明天/本周/逾期/所有」口径一致。
+	filtered := make([]ReminderDTO, 0, len(rows))
+	for _, row := range rows {
+		switch kind {
+		case assistantQueryKindTodos:
+			if row.StartAt != nil {
+				continue
+			}
+		case assistantQueryKindPlans:
+			if row.StartAt == nil && (row.RepeatRule == "" || row.RepeatRule == "none") {
+				continue
+			}
+		}
+		effective := assistantTaskEffectiveTime(row)
+		if overdueOnly && (effective == nil || !effective.Before(now)) {
+			continue
+		}
+		if from != nil || to != nil {
+			if effective == nil {
+				continue
+			}
+			if from != nil && effective.Before(*from) {
+				continue
+			}
+			if to != nil && !effective.Before(*to) {
+				continue
+			}
+		}
+		filtered = append(filtered, row)
+	}
+	rows = filtered
 	total := len(rows)
 	limit := opts.Limit
 	if limit <= 0 {
@@ -144,7 +200,6 @@ func queryAssistantTasks(db *gorm.DB, userID uint, opts AssistantQueryOptions, n
 		rows = rows[:limit]
 		truncated = true
 	}
-	loc := now.Location()
 	items := make([]AssistantQueryItem, 0, len(rows))
 	for _, row := range rows {
 		item := AssistantQueryItem{
@@ -183,6 +238,73 @@ func queryAssistantTasks(db *gorm.DB, userID uint, opts AssistantQueryOptions, n
 		items = append(items, item)
 	}
 	return AssistantQueryResult{Kind: kind, Label: label, Total: total, Items: items, Truncated: truncated}, nil
+}
+
+func assistantTaskEffectiveTime(row ReminderDTO) *time.Time {
+	switch {
+	case row.EndAt != nil:
+		return row.EndAt
+	case row.StartAt != nil:
+		return row.StartAt
+	default:
+		return row.DueAt
+	}
+}
+
+// assistantTaskQueryFilter 从用户口语里解析任务查询的时间范围：
+// 今天/明天/后天/本周/下周/逾期/所有，也兼容前端传下来的 digest 时间范围。
+func assistantTaskQueryFilter(opts AssistantQueryOptions, now time.Time, loc *time.Location) (from, to *time.Time, all, overdue, any bool) {
+	text := strings.TrimSpace(opts.Text)
+	if opt := strings.TrimSpace(opts.Option); opt != "" && opt != "open" {
+		if rng, err := parseCompletedRangeAt(opt, opts.From, opts.To, now); err == nil && (rng.Start != nil || rng.End != nil) {
+			return rng.Start, rng.End, false, false, true
+		}
+	}
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
+	setDay := func(offset int) {
+		start := dayStart.AddDate(0, 0, offset)
+		end := start.AddDate(0, 0, 1)
+		from, to, any = &start, &end, true
+	}
+	switch {
+	case strings.Contains(text, "大后天"):
+		setDay(3)
+	case strings.Contains(text, "后天"):
+		setDay(2)
+	case strings.Contains(text, "明天"):
+		setDay(1)
+	case strings.Contains(text, "今天"):
+		setDay(0)
+	}
+	if from == nil {
+		monday := dayStart.AddDate(0, 0, -((int(now.Weekday()) + 6) % 7))
+		switch {
+		case strings.Contains(text, "下周"):
+			start := monday.AddDate(0, 0, 7)
+			end := start.AddDate(0, 0, 7)
+			from, to, any = &start, &end, true
+		case strings.Contains(text, "本周") || strings.Contains(text, "这周") || strings.Contains(text, "这星期"):
+			start := monday
+			end := start.AddDate(0, 0, 7)
+			from, to, any = &start, &end, true
+		}
+	}
+	if containsAnyText(text, []string{"所有", "全部", "统统", "全都"}) {
+		all = true
+	}
+	if containsAnyText(text, []string{"逾期", "过期", "超期"}) {
+		overdue, any = true, true
+	}
+	return from, to, all, overdue, any
+}
+
+func containsAnyText(s string, words []string) bool {
+	for _, w := range words {
+		if strings.Contains(s, w) {
+			return true
+		}
+	}
+	return false
 }
 
 func queryAssistantNotes(db *gorm.DB, userID uint, opts AssistantQueryOptions, now time.Time, loc *time.Location) (AssistantQueryResult, error) {
@@ -327,6 +449,22 @@ func CompleteForAssistant(db *gorm.DB, userID, reminderID uint, originClientID s
 	return info, nil
 }
 
+// defaultAssistantChannels 与前端「快速新建」保持一致：站内消息 + 当前用户已绑定且启用的
+// 外部渠道（邮箱、QQ、飞书、钉钉等）。AI 创建待办/计划时不能再写死只发站内，否则用户
+// 明明配置了邮箱/机器人提醒，AI 建出来的任务却收不到。
+func defaultAssistantChannels(db *gorm.DB, userID uint) []string {
+	channels := []string{ChannelInApp}
+	for _, item := range channelStatuses(db, userID) {
+		if item.Channel == ChannelInApp {
+			continue
+		}
+		if item.Bound && item.Status == "active" {
+			channels = append(channels, item.Channel)
+		}
+	}
+	return channels
+}
+
 // CreateForAssistant 创建待办/计划/记事：与页面新建走同一套校验与广播。
 func CreateForAssistant(db *gorm.DB, userID uint, in AssistantCreateInput, originClientID string) (AssistantCreateInfo, error) {
 	title := strings.TrimSpace(in.Title)
@@ -350,9 +488,10 @@ func CreateForAssistant(db *gorm.DB, userID uint, in AssistantCreateInput, origi
 			return AssistantCreateInfo{}, errors.New("待办缺少提醒时间")
 		}
 		due := *in.StartAt
+		channels := defaultAssistantChannels(db, userID)
 		item, err := createReminder(db, userID, SaveReminderInput{
 			Title: title, Notes: notes, Kind: KindTask,
-			DueAt: &due, RepeatRule: repeat, Channels: []string{ChannelInApp},
+			DueAt: &due, RepeatRule: repeat, Channels: channels,
 		})
 		if err != nil {
 			return AssistantCreateInfo{}, err
@@ -364,9 +503,10 @@ func CreateForAssistant(db *gorm.DB, userID uint, in AssistantCreateInput, origi
 			return AssistantCreateInfo{}, errors.New("计划缺少开始时间")
 		}
 		start := *in.StartAt
+		channels := defaultAssistantChannels(db, userID)
 		input := SaveReminderInput{
 			Title: title, Notes: notes, Kind: KindTask,
-			StartAt: &start, RepeatRule: repeat, Channels: []string{ChannelInApp},
+			StartAt: &start, RepeatRule: repeat, Channels: channels,
 		}
 		if in.EndAt != nil {
 			end := *in.EndAt
@@ -380,4 +520,102 @@ func CreateForAssistant(db *gorm.DB, userID uint, in AssistantCreateInput, origi
 		return AssistantCreateInfo{ID: item.ID, Type: "plan", Title: item.Title, ListName: item.ListName, StartAt: &start, EndAt: input.EndAt}, nil
 	}
 	return AssistantCreateInfo{}, fmt.Errorf("不支持的记录类型：%s", in.Type)
+}
+
+// UpdateForAssistant 在小秘确认后改一条待办/计划的时间，或跳过重复任务的本次。
+// 与页面编辑走同一个 updateReminder，原有渠道、清单、重复规则和备注都会保留。
+func UpdateForAssistant(db *gorm.DB, userID uint, in AssistantUpdateInput, originClientID string) (AssistantUpdateInfo, error) {
+	dto, err := getReminder(db, userID, in.ID)
+	if err != nil {
+		return AssistantUpdateInfo{}, err
+	}
+	if dto.Kind == KindNote {
+		return AssistantUpdateInfo{}, errors.New("记事不能改时间")
+	}
+	loc := shanghai()
+	now := time.Now().In(loc)
+	duePtr := dto.DueAt
+	startPtr := dto.StartAt
+	endPtr := dto.EndAt
+	skipped := false
+	if in.Skip {
+		if dto.RepeatRule == "" || dto.RepeatRule == "none" || dto.DueAt == nil {
+			return AssistantUpdateInfo{}, errors.New("这条不是重复任务，不能跳过本次")
+		}
+		next, err := nextOccurrenceAfter(*dto.DueAt, dto.RepeatRule, dto.Calendar, dto.LunarAnchor, now)
+		if err != nil {
+			return AssistantUpdateInfo{}, err
+		}
+		if dto.StartAt != nil {
+			duration := time.Duration(0)
+			if dto.EndAt != nil {
+				duration = dto.EndAt.Sub(*dto.StartAt)
+			}
+			nextStart := next.In(loc)
+			startPtr = &nextStart
+			if duration > 0 {
+				nextEnd := nextStart.Add(duration)
+				endPtr = &nextEnd
+			}
+			duePtr = &nextStart
+		} else {
+			nextDue := next.In(loc)
+			duePtr = &nextDue
+		}
+		skipped = true
+	} else if in.TargetAt != nil {
+		target := in.TargetAt.In(loc)
+		if dto.StartAt != nil {
+			duration := time.Duration(0)
+			if dto.EndAt != nil {
+				duration = dto.EndAt.Sub(*dto.StartAt)
+			}
+			startPtr = &target
+			if duration > 0 {
+				nextEnd := target.Add(duration)
+				endPtr = &nextEnd
+			} else {
+				endPtr = nil
+			}
+			duePtr = &target
+		} else {
+			duePtr = &target
+			startPtr = nil
+			endPtr = nil
+		}
+	} else {
+		return AssistantUpdateInfo{}, errors.New("没有提供新的时间")
+	}
+	input := SaveReminderInput{
+		Title: dto.Title, Notes: dto.Notes, Kind: dto.Kind, ListID: dto.ListID,
+		Priority: dto.Priority, DueAt: duePtr, AllDay: dto.AllDay,
+		StartAt: startPtr, EndAt: endPtr, RepeatRule: dto.RepeatRule,
+		Calendar: dto.Calendar, LunarAnchor: dto.LunarAnchor,
+		RepeatNotifyMinutes: dto.RepeatNotifyMinutes,
+		Channels:            dto.Channels, ChannelTargets: dto.ChannelTargets,
+		Version: dto.Version,
+	}
+	updated, err := updateReminder(db, userID, dto.ID, input)
+	if err != nil {
+		return AssistantUpdateInfo{}, err
+	}
+	publishDataChanged(userID, "reminder", "updated", updated.ID, originClientID)
+	info := AssistantUpdateInfo{
+		ID: updated.ID, Title: updated.Title, StartAt: updated.StartAt, EndAt: updated.EndAt,
+		DueAt: updated.DueAt, RepeatRule: updated.RepeatRule, Skipped: skipped,
+	}
+	return info, nil
+}
+
+// DeleteForAssistant 删除（软删）一条待办、计划或记事，与页面删除同一套逻辑。
+func DeleteForAssistant(db *gorm.DB, userID, reminderID uint, originClientID string) (AssistantCompleteInfo, error) {
+	var item Reminder
+	if err := db.Where("id = ? AND user_id = ? AND deleted_at IS NULL", reminderID, userID).First(&item).Error; err != nil {
+		return AssistantCompleteInfo{}, err
+	}
+	if err := deleteReminder(db, userID, reminderID); err != nil {
+		return AssistantCompleteInfo{}, err
+	}
+	publishDataChanged(userID, "reminder", "deleted", reminderID, originClientID)
+	return AssistantCompleteInfo{ID: item.ID, Title: item.Title}, nil
 }

@@ -34,9 +34,10 @@ const (
 )
 
 type pendingAction struct {
-	Kind       string // complete / create
+	Kind       string // complete / create / update / delete / skip
 	ReminderID uint
 	Title      string
+	TargetAt   *time.Time // update 专用：改到的新时间
 	// create 专用（一句话可整理出多条，Drafts 至少 1 条）
 	Stage     string // confirming / need_time
 	Drafts    []CaptureResult
@@ -111,12 +112,14 @@ func resetPendingActionsForTest() {
 	pendingActionState.Lock()
 	pendingActionState.byUser = map[uint]*pendingAction{}
 	pendingActionState.Unlock()
+	resetQueryContextsForTest()
 }
 
 type actionIntent struct {
-	Kind      string // query / create / complete
+	Kind      string // query / create / complete / update / delete / skip
 	QueryKind string
 	Target    string
+	TimeExpr  string // update 专用：命令里「改到/推迟」之后的时间表达
 }
 
 var (
@@ -151,6 +154,21 @@ func looksLikeQueryText(text string) bool {
 	return strings.HasPrefix(text, "看") || strings.HasPrefix(text, "查")
 }
 
+// looksLikeOwnRecordsQuestion 识别「我还有那些待办」「我的提醒呢」这类口语问法。
+// 这些句子不一定带「哪些/查看/吗」等标准问句词，但点名了数据栏目并带有
+// 「还有/剩下/我的/那些」等归属或剩余含义，应走真实数据查询而不是交给模型猜。
+// 明确的创建/完成命令优先：像「提醒我明天还有开会」仍创建待办，
+// 「把那些待办标记完成」仍走完成流程。
+func looksLikeOwnRecordsQuestion(text string) bool {
+	if containsAny(text, actionCreateWords) {
+		return false
+	}
+	if containsAny(text, actionCompleteWords) && hasCompleteImperative(text) {
+		return false
+	}
+	return containsAny(text, []string{"还有", "还剩", "剩下", "剩余", "我的", "那些"})
+}
+
 // detectQueryKind 返回用户想查哪类数据；空串表示不像数据查询。
 func detectQueryKind(text string) (kind string, explicit bool) {
 	if strings.Contains(text, "记事本") ||
@@ -162,6 +180,9 @@ func detectQueryKind(text string) (kind string, explicit bool) {
 	}
 	if strings.Contains(text, "待办") {
 		return ActionQueryTodos, true
+	}
+	if containsAny(text, []string{"安排", "日程", "要做的事", "要做啥", "要做什么"}) {
+		return ActionQueryReminders, true
 	}
 	if strings.Contains(text, "提醒") {
 		return ActionQueryReminders, true
@@ -231,7 +252,11 @@ func detectActionIntent(text string, digest *digestInput) actionIntent {
 	}
 	queryish := looksLikeQueryText(text)
 	kind, explicit := detectQueryKind(text)
-	if queryish || (kind != "" && containsAny(text, actionIncompleteWords)) {
+	maintenanceish := containsAny(text, []string{"删掉", "删除", "移除", "改到", "改成", "改为", "改至", "推迟", "延后", "提前", "跳过", "调整到", "挪到", "移到"})
+	completeish := containsAny(text, actionCompleteWords) && hasCompleteImperative(text)
+	timeQuery := containsAny(text, []string{"今天", "明天", "后天", "本周", "这周", "下周", "有什么", "有啥", "所有", "全部", "逾期", "过期"}) &&
+		!containsAny(text, actionCreateWords) && !maintenanceish && !completeish
+	if queryish || (kind != "" && (containsAny(text, actionIncompleteWords) || looksLikeOwnRecordsQuestion(text) || timeQuery)) {
 		if kind == "" {
 			return actionIntent{}
 		}
@@ -247,6 +272,9 @@ func detectActionIntent(text string, digest *digestInput) actionIntent {
 	}
 	if target, ok := detectCompleteTarget(text); ok {
 		return actionIntent{Kind: "complete", Target: target}
+	}
+	if intent, ok := detectMaintenanceIntent(text); ok {
+		return intent
 	}
 	// 没有问句词、也没说要创建/完成，但直接点名「记事本/未完成的待办」也别让模型硬猜。
 	if kind != "" && (kind == ActionQueryNotes || containsAny(text, actionIncompleteWords)) {
@@ -340,10 +368,16 @@ func tryWebAction(db *gorm.DB, userID uint, text string, digest *digestInput, se
 			return executePendingAction(db, userID, p, originClientID, now), true
 		}
 		if isActionCancel(text) {
-			if p.Kind == "complete" {
+			switch p.Kind {
+			case "complete":
 				return "好的，已取消，不会把这条标记为完成。", true
+			case "update", "skip":
+				return "好的，已取消，不会修改这条记录。", true
+			case "delete":
+				return "好的，已取消，不会删除这条记录。", true
+			default:
+				return "好的，已取消，不会创建这条记录。", true
 			}
-			return "好的，已取消，不会创建这条记录。", true
 		}
 		if p.Kind == "create" && !looksLikeQueryText(text) &&
 			(p.Stage == "need_time" || looksLikeCreateRevision(text, now)) {
@@ -375,6 +409,21 @@ func tryWebAction(db *gorm.DB, userID uint, text string, digest *digestInput, se
 			return "", false
 		}
 		return handleCompleteRequest(db, userID, intent.Target, text, now), true
+	case "update":
+		if actionProvider == nil || actionProvider.Update == nil {
+			return "", false
+		}
+		return handleUpdateRequest(db, userID, intent, text, now), true
+	case "delete":
+		if actionProvider == nil || actionProvider.Delete == nil {
+			return "", false
+		}
+		return handleDeleteRequest(db, userID, intent, text, now), true
+	case "skip":
+		if actionProvider == nil || actionProvider.Update == nil {
+			return "", false
+		}
+		return handleSkipRequest(db, userID, intent, text, now), true
 	case "create":
 		if actionProvider == nil || actionProvider.Create == nil {
 			return "", false
@@ -395,6 +444,9 @@ func handleQueryAction(db *gorm.DB, userID uint, intent actionIntent, text strin
 		}
 		req.Keyword = strings.TrimSpace(digest.Keyword)
 	}
+	if intent.QueryKind == ActionQueryNotes && req.Keyword == "" {
+		req.Keyword = extractAssistantNoteKeyword(text)
+	}
 	if intent.QueryKind == ActionQueryTodos || intent.QueryKind == ActionQueryPlans || intent.QueryKind == ActionQueryReminders {
 		req.Limit = 40
 	} else {
@@ -408,6 +460,8 @@ func handleQueryAction(db *gorm.DB, userID uint, intent actionIntent, text strin
 	if res.NeedsRange {
 		return "你想查看哪段时间的记事？可以告诉我具体日期（例如「2026-12-20」或「12月20日」），也可以说「今天 / 昨天 / 上周 / 本月 / 近 7 天」。"
 	}
+	// 记住这次给用户看到的顺序，后续「把第 2 条完成/改到明天/删掉第 2 条」按同一份列表解析。
+	saveQueryContext(userID, intent.QueryKind, res.Items, now)
 	return formatQueryReply(res, now)
 }
 
@@ -480,7 +534,7 @@ func formatQueryReply(res ActionQueryResult, now time.Time) string {
 	if res.Truncated {
 		fmt.Fprintf(&b, "\n（共 %d 条，只列出前 %d 条。）", res.Total, len(res.Items))
 	}
-	b.WriteString("\n想把其中一条标记完成，可以对我说：「把 <标题> 标记为完成」。")
+	b.WriteString("\n想操作其中一条，可以直接说：「把第 2 条完成」或「把 <标题> 标记为完成」；也可以「把第 2 条改到明天下午三点」「删掉第 2 条」「跳过第 2 条本次」。")
 	return strings.TrimSpace(b.String())
 }
 
@@ -582,6 +636,28 @@ func formatActionTime(t time.Time) string {
 // ---- 标记完成 ----
 
 func handleCompleteRequest(db *gorm.DB, userID uint, target, text string, now time.Time) string {
+	// 有最近查询结果时优先按那份列表解析，避免「第 2 条」在完成时对应到另一条任务。
+	if target != "" || hasOrdinalText(text) {
+		matches, _, err := resolveActionCandidates(db, userID, target, text, now, false)
+		if err != nil {
+			return fmt.Sprintf("查询未完成提醒时出了点问题：%v", err)
+		}
+		if len(matches) == 1 {
+			chosen := matches[0]
+			savePendingAction(userID, &pendingAction{
+				Kind: "complete", ReminderID: chosen.ID, Title: chosen.Title, ExpiresAt: now.Add(webPendingTTL),
+			})
+			return fmt.Sprintf("找到未完成的提醒：%s\n\n确认把它标记为完成吗？回复「确认」执行，回复「取消」放弃（10 分钟内有效）。", formatActionTaskLine(chosen))
+		}
+		if len(matches) > 1 {
+			var b strings.Builder
+			fmt.Fprintf(&b, "找到多条和「%s」有关的未完成提醒，你是指哪一条？\n\n", target)
+			b.WriteString(formatActionCandidates(matches, webBriefListLimit))
+			b.WriteString("\n请回复「把 <完整标题> 标记为完成」。")
+			return b.String()
+		}
+		// 没匹配到：下面拉一次完整未完成列表，给用户看有哪些可选。
+	}
 	res, err := actionProvider.Query(db, userID, ActionQueryRequest{Kind: ActionQueryReminders, Limit: webCompleteMaxLookup})
 	if err != nil {
 		return fmt.Sprintf("查询未完成提醒时出了点问题：%v", err)
@@ -591,30 +667,14 @@ func handleCompleteRequest(db *gorm.DB, userID uint, target, text string, now ti
 		return "现在没有未完成的提醒，也没有可以标记完成的任务。"
 	}
 	if target == "" {
-		return "你想把哪一条标记完成？现在未完成的有：\n\n" + briefTaskList(items) + "\n\n回复「把 <标题> 标记为完成」，我会再和你确认一次。"
-	}
-	matches := matchActionTasks(items, target, text)
-	if len(matches) == 0 {
-		return fmt.Sprintf("没找到和「%s」匹配的未完成提醒。\n\n现在未完成的有：\n\n%s\n\n回复「把 <标题> 标记为完成」即可。", target, briefTaskList(items))
-	}
-	if len(matches) > 1 {
-		// 多条同等匹配：列出来让用户说清楚，先不设待确认，以免误完成。
-		var b strings.Builder
-		fmt.Fprintf(&b, "找到多条和「%s」有关的未完成提醒，你是指哪一条？\n\n", target)
-		for i, item := range matches {
-			if i >= webBriefListLimit {
-				break
-			}
-			fmt.Fprintf(&b, "- %s\n", formatActionTaskLine(item))
+		ctx := loadQueryContext(userID, now)
+		shown := items
+		if ctx != nil && len(ctx.Items) > 0 {
+			shown = ctx.Items
 		}
-		b.WriteString("\n请回复「把 <完整标题> 标记为完成」。")
-		return b.String()
+		return "你想把哪一条标记完成？现在未完成的有：\n\n" + formatActionCandidates(shown, webBriefListLimit) + "\n\n回复「把 <标题> 标记为完成」或「把第 N 条完成」，我会再和你确认一次。"
 	}
-	chosen := matches[0]
-	savePendingAction(userID, &pendingAction{
-		Kind: "complete", ReminderID: chosen.ID, Title: chosen.Title, ExpiresAt: now.Add(webPendingTTL),
-	})
-	return fmt.Sprintf("找到未完成的提醒：%s\n\n确认把它标记为完成吗？回复「确认」执行，回复「取消」放弃（10 分钟内有效）。", formatActionTaskLine(chosen))
+	return fmt.Sprintf("没找到和「%s」匹配的未完成提醒。\n\n现在未完成的有：\n\n%s\n\n回复「把 <标题> 标记为完成」即可。", target, briefTaskList(items))
 }
 
 func briefTaskList(items []ActionQueryItem) string {
@@ -1033,6 +1093,54 @@ func executePendingAction(db *gorm.DB, userID uint, p *pendingAction, originClie
 			return fmt.Sprintf("已把「%s」标记为完成 ✅ 这是重复任务，%s。", res.Title, next)
 		}
 		return fmt.Sprintf("已把「%s」标记为完成 ✅", res.Title)
+	}
+	if p.Kind == "update" || p.Kind == "skip" {
+		if actionProvider == nil || actionProvider.Update == nil {
+			return "修改失败：数据模块没有就绪。"
+		}
+		res, err := actionProvider.Update(db, userID, ActionUpdateRequest{
+			ID: p.ReminderID, TargetAt: p.TargetAt, Skip: p.Kind == "skip",
+		}, originClientID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return "没找到这条记录，可能已经被删除了，这次没有做任何修改。"
+			}
+			return fmt.Sprintf("修改失败：%v", err)
+		}
+		when := res.DueAt
+		if res.StartAt != nil {
+			when = res.StartAt
+		}
+		if res.Skipped {
+			logger.Info("assistant-action: 已跳过本次（user=%d id=%d）", userID, res.ID)
+			if when != nil {
+				return fmt.Sprintf("已跳过「%s」的本次提醒，下一次已排到 %s。", res.Title, formatActionTime(*when))
+			}
+			return fmt.Sprintf("已跳过「%s」的本次提醒。", res.Title)
+		}
+		logger.Info("assistant-action: 已改期（user=%d id=%d）", userID, res.ID)
+		if when == nil {
+			return fmt.Sprintf("已更新「%s」。", res.Title)
+		}
+		reply := fmt.Sprintf("已把「%s」改到 %s", res.Title, formatActionTime(*when))
+		if res.EndAt != nil {
+			reply += "，结束 " + formatActionTime(*res.EndAt)
+		}
+		return reply + "。"
+	}
+	if p.Kind == "delete" {
+		if actionProvider == nil || actionProvider.Delete == nil {
+			return "删除失败：数据模块没有就绪。"
+		}
+		res, err := actionProvider.Delete(db, userID, p.ReminderID, originClientID)
+		if err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return "没找到这条记录，可能已经被删除了。"
+			}
+			return fmt.Sprintf("删除失败：%v", err)
+		}
+		logger.Info("assistant-action: 已删除（user=%d id=%d）", userID, res.ID)
+		return fmt.Sprintf("已删除「%s」。", res.Title)
 	}
 
 	// create

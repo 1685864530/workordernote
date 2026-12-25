@@ -256,3 +256,170 @@ func TestCreateForAssistant(t *testing.T) {
 		t.Fatalf("不支持的模块应拒绝")
 	}
 }
+
+func TestCreateForAssistantUsesBoundChannels(t *testing.T) {
+	cleanup := testDB(t)
+	defer cleanup()
+	const userID = 79
+	loc := shanghai()
+	due := time.Now().In(loc).Add(2 * time.Hour)
+	for _, b := range []ChannelBinding{
+		{UserID: userID, Channel: ChannelEmail, Target: "a@b.com", TargetMasked: "a***@b.com", Status: "active"},
+		{UserID: userID, Channel: ChannelQQ, Target: "openid-1", TargetMasked: "QQ 用户", Status: "active"},
+		{UserID: userID, Channel: ChannelFeishu, Target: "open-2", TargetMasked: "飞书", Status: "disabled"},
+	} {
+		if err := appDB.Create(&b).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err := CreateForAssistant(appDB, userID, AssistantCreateInput{
+		Type: "todo", Title: "吃药", RepeatRule: "none", StartAt: &due,
+	}, "test-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dto, err := getReminder(appDB, userID, info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, ch := range dto.Channels {
+		got[ch] = true
+	}
+	for _, want := range []string{ChannelInApp, ChannelEmail, ChannelQQ} {
+		if !got[want] {
+			t.Errorf("AI 创建的待办应包含渠道 %s，实际 %v", want, dto.Channels)
+		}
+	}
+	if got[ChannelFeishu] {
+		t.Errorf("未启用的飞书绑定不应加入渠道：%v", dto.Channels)
+	}
+}
+
+func TestUpdateSkipAndDeleteForAssistant(t *testing.T) {
+	cleanup := testDB(t)
+	defer cleanup()
+	const userID = 80
+	loc := shanghai()
+	now := time.Now().In(loc)
+	due := time.Date(now.Year(), now.Month(), now.Day(), 9, 0, 0, 0, loc).AddDate(0, 0, 1)
+	info, err := CreateForAssistant(appDB, userID, AssistantCreateInput{
+		Type: "todo", Title: "吃药", Notes: "饭后", RepeatRule: "daily", StartAt: &due,
+	}, "test-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := due.Add(3 * time.Hour)
+	upd, err := UpdateForAssistant(appDB, userID, AssistantUpdateInput{ID: info.ID, TargetAt: &target}, "test-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd.Title != "吃药" || upd.DueAt == nil || !upd.DueAt.Equal(target) || upd.RepeatRule != "daily" {
+		t.Fatalf("改期结果不对：%+v", upd)
+	}
+	dto, err := getReminder(appDB, userID, info.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dto.Notes != "饭后" || dto.Title != "吃药" {
+		t.Fatalf("改期不应丢失备注/标题：%+v", dto)
+	}
+	oldDue := *upd.DueAt
+	skip, err := UpdateForAssistant(appDB, userID, AssistantUpdateInput{ID: info.ID, Skip: true}, "test-client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !skip.Skipped || skip.DueAt == nil || !skip.DueAt.After(oldDue) || skip.DueAt.Sub(oldDue) != 24*time.Hour {
+		t.Fatalf("跳过本次应顺延到下一次：old=%v skip=%+v", oldDue, skip)
+	}
+	if _, err := DeleteForAssistant(appDB, userID, info.ID, "test-client"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := getReminder(appDB, userID, info.ID); err == nil {
+		t.Fatalf("删除后不应再查到该记录")
+	}
+}
+
+func TestAssistantTaskQueryFilter(t *testing.T) {
+	loc := shanghai()
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, loc) // 周五
+	cases := []struct {
+		text    string
+		wantAny bool
+		all     bool
+		overdue bool
+		from    string
+		to      string
+	}{
+		{"今天有什么安排", true, false, false, "2026-12-25", "2026-12-26"},
+		{"明天有哪些提醒", true, false, false, "2026-12-26", "2026-12-27"},
+		{"本周未完成的计划", true, false, false, "2026-12-21", "2026-12-28"},
+		{"下周的计划", true, false, false, "2026-12-28", "2027-01-04"},
+		{"所有未完成待办", false, true, false, "", ""},
+		{"有哪些逾期提醒", true, false, true, "", ""},
+	}
+	for _, tc := range cases {
+		from, to, all, overdue, any := assistantTaskQueryFilter(AssistantQueryOptions{Text: tc.text}, now, loc)
+		if any != tc.wantAny || all != tc.all || overdue != tc.overdue {
+			t.Errorf("%q flags = any:%v all:%v overdue:%v，期望 %v/%v/%v", tc.text, any, all, overdue, tc.wantAny, tc.all, tc.overdue)
+			continue
+		}
+		gotFrom, gotTo := "", ""
+		if from != nil {
+			gotFrom = from.Format("2006-01-02")
+		}
+		if to != nil {
+			gotTo = to.Format("2006-01-02")
+		}
+		if gotFrom != tc.from || gotTo != tc.to {
+			t.Errorf("%q 范围 = %s~%s，期望 %s~%s", tc.text, gotFrom, gotTo, tc.from, tc.to)
+		}
+	}
+}
+
+func TestQueryForAssistantAllTodosAndNoteKeyword(t *testing.T) {
+	cleanup := testDB(t)
+	defer cleanup()
+	const userID = 81
+	loc := shanghai()
+	now := time.Now().In(loc)
+	soon := now.Add(2 * 24 * time.Hour)
+	far := now.Add(30 * 24 * time.Hour)
+	if _, err := CreateForAssistant(appDB, userID, AssistantCreateInput{Type: "todo", Title: "近期待办", RepeatRule: "none", StartAt: &soon}, "c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateForAssistant(appDB, userID, AssistantCreateInput{Type: "todo", Title: "远期待办", RepeatRule: "none", StartAt: &far}, "c"); err != nil {
+		t.Fatal(err)
+	}
+	near, err := QueryForAssistant(appDB, userID, AssistantQueryOptions{Kind: "todos"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if near.Total != 1 {
+		t.Fatalf("默认待办口径应只包含近 7 天，实际 %d：%+v", near.Total, near.Items)
+	}
+	all, err := QueryForAssistant(appDB, userID, AssistantQueryOptions{Kind: "todos", Text: "所有未完成待办"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if all.Total != 2 {
+		t.Fatalf("「所有未完成待办」应包含全部未完成，实际 %d：%+v", all.Total, all.Items)
+	}
+	if _, err := CreateNote(appDB, userID, "会议记录", "讨论了明年的预算和合同", "c"); err != nil {
+		t.Fatal(err)
+	}
+	hit, err := QueryForAssistant(appDB, userID, AssistantQueryOptions{Kind: "notes", Keyword: "预算"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hit.Total != 1 {
+		t.Fatalf("记事关键词查询应命中 1 条，实际 %d", hit.Total)
+	}
+	miss, err := QueryForAssistant(appDB, userID, AssistantQueryOptions{Kind: "notes", Keyword: "不存在的词"}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if miss.Total != 0 {
+		t.Fatalf("不存在的关键词不应命中，实际 %d", miss.Total)
+	}
+}

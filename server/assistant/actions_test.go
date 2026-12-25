@@ -20,6 +20,10 @@ func TestDetectActionIntent(t *testing.T) {
 		wantTarget string
 	}{
 		{"帮我查询还有哪些待办未完成", nil, "query", ActionQueryTodos, ""},
+		{"我还有那些待办", nil, "query", ActionQueryTodos, ""},
+		{"我还有哪些待办", nil, "query", ActionQueryTodos, ""},
+		{"我的提醒", nil, "query", ActionQueryReminders, ""},
+		{"我的计划还有什么", nil, "query", ActionQueryPlans, ""},
 		{"计划未完成的有哪些", nil, "query", ActionQueryPlans, ""},
 		{"查看记事本", nil, "query", ActionQueryNotes, ""},
 		{"获取指定时间的记事本", nil, "query", ActionQueryNotes, ""},
@@ -30,6 +34,7 @@ func TestDetectActionIntent(t *testing.T) {
 		{"写今年的年报", nil, "", "", ""},
 		{"你好", nil, "", "", ""},
 		{"帮我创建一个待办，明天早上九点提醒我吃柳氮黄吡啶这个药", nil, "create", "", ""},
+		{"提醒我明天还有开会", nil, "create", "", ""},
 		{"明天早上八点我要去买菜，给我建一个计划", nil, "create", "", ""},
 		{"记一下：客户尾款两万", nil, "create", "", ""},
 		{"帮我把买菜标记为完成", nil, "complete", "", "买菜"},

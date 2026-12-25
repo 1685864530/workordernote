@@ -91,6 +91,25 @@ func main() {
 				StartAt: info.StartAt, EndAt: info.EndAt,
 			}, nil
 		},
+		Update: func(db *gorm.DB, userID uint, in assistant.ActionUpdateRequest, originClientID string) (assistant.ActionUpdateResult, error) {
+			info, err := reminder.UpdateForAssistant(db, userID, reminder.AssistantUpdateInput{
+				ID: in.ID, TargetAt: in.TargetAt, Skip: in.Skip,
+			}, originClientID)
+			if err != nil {
+				return assistant.ActionUpdateResult{}, err
+			}
+			return assistant.ActionUpdateResult{
+				ID: info.ID, Title: info.Title, StartAt: info.StartAt, EndAt: info.EndAt,
+				DueAt: info.DueAt, RepeatRule: info.RepeatRule, Skipped: info.Skipped,
+			}, nil
+		},
+		Delete: func(db *gorm.DB, userID, reminderID uint, originClientID string) (assistant.ActionDeleteResult, error) {
+			info, err := reminder.DeleteForAssistant(db, userID, reminderID, originClientID)
+			if err != nil {
+				return assistant.ActionDeleteResult{}, err
+			}
+			return assistant.ActionDeleteResult{ID: info.ID, Title: info.Title}, nil
+		},
 	})
 	// QQ 机器人「随手记」：把已绑定用户发来的一句话交给小秘整理成待办/计划/记事
 	// 草稿，再由 reminder 的会话状态机负责追问、复述确认与落库。

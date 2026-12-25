@@ -602,7 +602,7 @@ func executeQQCapture(db *gorm.DB, userID uint, draft QuickCaptureResult) (strin
 			Kind:       KindTask,
 			DueAt:      &due,
 			RepeatRule: draft.RepeatRule,
-			Channels:   []string{ChannelInApp},
+			Channels:   defaultAssistantChannels(db, userID),
 		})
 		if err != nil {
 			return "", err
@@ -624,7 +624,7 @@ func executeQQCapture(db *gorm.DB, userID uint, draft QuickCaptureResult) (strin
 			Kind:       KindTask,
 			StartAt:    &start,
 			RepeatRule: draft.RepeatRule,
-			Channels:   []string{ChannelInApp},
+			Channels:   defaultAssistantChannels(db, userID),
 		}
 		if draft.EndAt != nil {
 			end := *draft.EndAt
